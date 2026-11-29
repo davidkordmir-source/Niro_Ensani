@@ -19,8 +19,9 @@ from PySide6.QtWidgets import (
 
 from . import __version__
 from .access import Access, Account, visible_view
-from .access_ui import AccountsDialog, AuditDialog
+from .access_ui import AccountsDialog, AuditDialog, PasswordDialog
 from .attendance_page import AttendanceDialog, AttendancePage
+from .audit import column_names, details, field_changes, message, reset_changes, row_changes
 from .catalog import distinct_values, report_filename
 from .dashboard import DashboardPage, summarize
 from .dashboard_tools import LayoutDialog, PhraseDialog, ResultsDialog, export_pack, meeting_settings, pack_charts, prepare_pack
@@ -33,6 +34,7 @@ from .office_ui import DossierDialog, OfficePage, QualityDialog, ReminderDialog,
 from .pages import PeoplePage, ReportPage, SettingsPage
 from .record_fields import DEFAULT_COMBO_COLUMNS
 from .reports import Report, export
+from .schema import PROFILE_SHEET
 from .state import Store, namespace
 from .theme import ASSETS, FONT_NAMES, THEMES, application_palette, interface_font, style
 from .time_ui import TimekeepingDialog
@@ -689,22 +691,26 @@ class Window(QMainWindow):
         self._plan_filter(immediate=True)
 
     def _show_permissions(self):
-        manager, editable, sensitive = self.account.manages, self.account.edits, self.account.sees_sensitive
+        account = self.account
+        sensitive = account.sees_sensitive
         available = bool(self.view and self.view.snapshot.columns)
-        self.link_button.setEnabled(manager)
-        self.people.permissions(editable, editable and sensitive, sensitive)
-        self.people.table.empty_action.setEnabled(manager)
-        self.reports.can_export = self.account.exports
+        self.link_button.setEnabled(account.controls_source)
+        self.people.permissions(account.edits, account.deletes, sensitive)
+        self.people.table.empty_action.setEnabled(account.controls_source)
+        self.reports.can_export = account.exports
         self.reports.set_busy(self.export_busy)
-        for button_ in self.options.source_actions:
-            button_.setEnabled(manager)
-        if not manager:
-            for control in (self.options.sheet, self.options.backup_button, self.options.reset_button):
-                control.setEnabled(False)
-        self.options.combo_button.setEnabled(manager and available)
-        if not editable:
+        connect, blank = self.options.source_actions
+        connect.setEnabled(account.controls_source)
+        blank.setEnabled(account.controls_source and account.writes_workbook)
+        if not account.controls_source:
+            self.options.sheet.setEnabled(False)
+        if not (account.controls_source and account.exports):
+            self.options.backup_button.setEnabled(False)
+        if not (account.controls_source and account.deletes):
+            self.options.reset_button.setEnabled(False)
+        if not account.writes_workbook:
             self.analytics.create_button.setEnabled(False)
-        self.attendance.set_permissions(editable and sensitive)
+        self.attendance.set_permissions(account.writes_workbook and sensitive)
         self.dashboard.layout_button.setEnabled(available)
         self.dashboard.meeting_button.setEnabled(available and self.account.exports and not self.export_busy)
         self.office_page.set_connected(available)
@@ -721,10 +727,21 @@ class Window(QMainWindow):
         return {key for key in value if isinstance(key, str)} if isinstance(value, list) else set()
 
     def change_private_fields(self, keys):
-        if self.account.manages and self.view:
+        if self.account.controls_source and self.view:
             scope = namespace(self.view.snapshot)
+            columns = self.view.snapshot.columns
+            names = column_names(columns)
+            previous = self.private_fields(self.view)
+            changes = [(message("private_fields"), name, column.key in previous, column.key in keys)
+                       for column, name in zip(columns, names) if (column.key in previous) != (column.key in keys)]
+            if not changes:
+                return
+            try:
+                self.store.audit(self.actor(), scope, "private_saved", details(changes, location="access"))
+            except (OSError, sqlite3.Error) as error:
+                self._message("operation_error", self._reason(error))
+                return
             self.settings.setValue("office/private/" + scope, json.dumps(sorted(keys), ensure_ascii=False))
-            self.store.audit(self.actor(), scope, "private_saved", str(len(keys)))
 
     def actor(self):
         return self.account.name or self.t("local_guest")
@@ -735,7 +752,7 @@ class Window(QMainWindow):
         def logged():
             result = work()
             try:
-                self.store.audit(actor, scope, action, detail)
+                self.store.audit(actor, scope, action, detail(result) if callable(detail) else detail)
             except (OSError, sqlite3.Error):
                 self.audit_error.emit()
             return result
@@ -746,14 +763,19 @@ class Window(QMainWindow):
         QTimer.singleShot(0, self, lambda: self.notify(self.t("audit_error")))
 
     def open_access(self):
-        if self.account.manages:
+        if self.account.manages_accounts:
             original = self.account
             AccountsDialog(self).exec()
             if self.account != original:
                 self._build()
+                self._plan_filter(immediate=True)
+
+    def open_password(self):
+        if self.account.key:
+            PasswordDialog(self).exec()
 
     def open_audit(self):
-        if self.account.manages:
+        if self.account.reviews_history:
             AuditDialog(self).exec()
 
     def open_dossier(self, selected=None):
@@ -867,7 +889,7 @@ class Window(QMainWindow):
 
     def _create_profile_sheet(self):
         data = self.analytics_data
-        if data is None or data.profiles is not None or not self.account.edits or not self.account.sees_sensitive:
+        if data is None or data.profiles is not None or not self.account.writes_workbook or not self.account.sees_sensitive:
             return
         snapshot = data.view.snapshot
 
@@ -879,11 +901,13 @@ class Window(QMainWindow):
             self._apply(view)
             self.notify(insight_text(self.language, "profile_created"))
 
-        self._run_write(self.with_audit(write, "logged_profile", data.view), saved, expected=data.view)
+        log = details(field_changes(snapshot.path.name, {}, {"sheet": PROFILE_SHEET}),
+                      location="scope_excel")
+        self._run_write(self.with_audit(write, "logged_profile", data.view, log), saved, expected=data.view)
 
     def _attendance_dialog(self, operation):
         data = self.analytics_data
-        if data is None or self.write_busy or not self.account.edits or not self.account.sees_sensitive:
+        if data is None or self.write_busy or not self.account.writes_workbook or not self.account.sees_sensitive:
             return
         event = self.attendance.selected() if operation != "add" else None
         if operation != "add" and event is None:
@@ -897,6 +921,25 @@ class Window(QMainWindow):
                                       lambda payload: self.store.backup(path, payload))
             return self.store.view(updated)
 
+        def activity(request=None):
+            def fields(day, session, status, name, personnel, national):
+                return {
+                    "pick_person": name, "personnel_code": personnel, "national_code": national,
+                    "ins_session_date": day.toString("yyyy-MM-dd"), "ins_session": session,
+                    "ins_status": message("ins_" + status),
+                }
+
+            previous = fields(event.day, event.session, event.status, event.name, event.personnel, event.national) if event else {}
+            current = {}
+            if request:
+                person_ref, day, session, status = request
+                person = next((item for item in data.people if item.ref == person_ref), None)
+                current = fields(day, session.strip(), status, person.name if person else event.name,
+                                 person.personnel if person else event.personnel, person.national if person else event.national)
+            source = previous or current
+            subject = " · ".join(filter(None, (source["pick_person"], source["personnel_code"] or source["national_code"])))
+            return details(field_changes(subject, previous, current), location="scope_excel")
+
         if operation == "remove":
             box = QMessageBox(QMessageBox.Icon.Warning, t("attendance_title"), t("attendance_delete_question"), parent=self)
             remove = box.addButton(self.t("delete"), QMessageBox.ButtonRole.DestructiveRole)
@@ -907,7 +950,9 @@ class Window(QMainWindow):
                 def deleted(view):
                     self._apply(view)
                     self.notify(t("attendance_deleted"))
-                self._run_write(self.with_audit(lambda: write((None, None, "", ""), delete=True), "logged_sport", data.view),
+                log = activity()
+                self._run_write(self.with_audit(lambda: write((None, None, "", ""), delete=True), "logged_sport_delete",
+                                                data.view, log),
                                 deleted, expected=data.view)
             return
 
@@ -918,7 +963,8 @@ class Window(QMainWindow):
                 self._apply(view)
                 self.notify(t("attendance_saved"))
                 dialog.accept()
-            self._run_write(self.with_audit(lambda: write(request), "logged_sport", data.view),
+            action = "logged_sport" if event else "logged_sport_add"
+            self._run_write(self.with_audit(lambda: write(request), action, data.view, lambda _: activity(request)),
                             saved, dialog.failed, expected=data.view)
 
         dialog.submitted.connect(submitted)
@@ -941,10 +987,12 @@ class Window(QMainWindow):
 
     def _show_combo_count(self):
         self.options.show_combo_count(bool(self.view and self.view.snapshot.columns), len(self._combo_keys(self.view)))
+        if not self.account.controls_source:
+            self.options.combo_button.setEnabled(False)
 
     def configure_combos(self):
         view = self.view
-        if not view or not view.snapshot.columns or not self.account.manages:
+        if not view or not view.snapshot.columns or not self.account.controls_source:
             return
         columns = view.snapshot.columns
         dialog = ColumnsDialog(self, self.language, columns, self._combo_keys(view), title=self.t("combo_setup"))
@@ -1030,14 +1078,14 @@ class Window(QMainWindow):
         self.bus.submit(load, done)
 
     def choose_file(self):
-        if not self.account.manages:
+        if not self.account.controls_source:
             return
         selected, _ = QFileDialog.getOpenFileName(self, self.t("open_source"), str(self.source_path or ""), "Excel (*.xlsx)")
         if selected:
             self._load(Path(selected), manual=True)
 
     def create_file(self):
-        if not self.account.manages:
+        if not (self.account.controls_source and self.account.writes_workbook):
             return
         destination, _ = QFileDialog.getSaveFileName(self, self.t("blank_workbook"), "Personnel.xlsx", "Excel (*.xlsx)")
         if not destination:
@@ -1045,10 +1093,12 @@ class Window(QMainWindow):
         path = self._extension(Path(destination), ".xlsx")
         if not self._destination_allowed(path):
             return
-        self._run_write(lambda: make_template(path), lambda _: self._load(path, manual=True))
+        log = details(field_changes(path.name, {}, {"excel_source": path.name}), location="scope_excel")
+        self._run_write(self.with_audit(lambda: make_template(path), "logged_template", detail=log),
+                        lambda _: self._load(path, manual=True))
 
     def choose_sheet(self):
-        if not self.account.manages:
+        if not self.account.controls_source:
             return
         selected = self.options.sheet.currentData()
         chosen = selected, self.options.sheet.currentText()
@@ -1094,7 +1144,7 @@ class Window(QMainWindow):
         self.bus.submit(filter_all, show)
 
     def _record(self, operation):
-        if not self.account.edits or operation == "delete" and not self.account.sees_sensitive:
+        if not self.account.edits or operation == "delete" and not self.account.deletes:
             return
         if self.record_dialog is not None:
             if self.record_dialog.isMinimized():
@@ -1114,7 +1164,7 @@ class Window(QMainWindow):
             return
         choices = {key: self.catalog.get(key, ()) for key in self._combo_keys(view)}
         dialog = RecordDialog(self, self.language, view.snapshot.columns, record, operation,
-                              choices=choices, palette=self.colors)
+                              choices=choices, palette=self.colors, workbook_write=self.account.writes_workbook)
         self.record_dialog = dialog
 
         def close_dialog():
@@ -1125,31 +1175,55 @@ class Window(QMainWindow):
             if view is not self.view:
                 dialog.failed(self.t("source_changed"))
                 return
-            if values.keys() - {column.key for column in view.snapshot.columns}:
+            visible_keys = {column.key for column in view.snapshot.columns}
+            if (not self.account.edits or operation == "delete" and not self.account.deletes or
+                    target not in ("local", "excel") or target == "excel" and not self.account.writes_workbook or
+                    values.keys() - visible_keys):
                 dialog.failed(self.t("access_denied"))
                 return
-
-            def apply():
-                if target == "local":
-                    return self.store.change(raw, operation, source, values)
-                snapshot = raw.snapshot
-                row = source.source.number if source and source.source else None
-                verb = "add" if row is None and operation == "edit" else operation
-                updated = update_workbook(snapshot, verb, row, values, lambda payload: self.store.backup(snapshot.path, payload))
-                return self.store.finish_source_change(updated, source, verb, values)
 
             def finished(new_view):
                 self._apply(new_view, reading=target == "excel")
                 self.notify(self.t("saved_excel" if target == "excel" else "saved_local"))
                 dialog.accept()
 
-            fields = tuple(column.title(self.language) for column in view.snapshot.columns if column.key in values)
-            detail = " · ".join((record.token if record else target, *fields))
-            self._run_write(self.with_audit(apply, "logged_" + operation, view, detail),
-                            finished, dialog.failed, expected=view)
+            if target == "local":
+                actor = self.actor()
+                work = lambda: self.store.change(raw, operation, source, values, actor=actor)
+            else:
+                work = self._workbook_record_write(raw, operation, source, values, visible_keys)
+            self._run_write(work, finished, dialog.failed, expected=view)
         dialog.submitted.connect(commit)
         dialog.finished.connect(close_dialog)
         dialog.show()
+
+    def _workbook_record_write(self, view, operation, record, values, visible_keys):
+        snapshot = view.snapshot
+        prior = record.source if record else None
+        row_number = prior.number if prior else None
+        verb = "add" if prior is None and operation == "edit" else operation
+        if record and prior is None:
+            hidden = {column.key: value for column, value in zip(snapshot.columns, record.values)
+                      if column.key not in visible_keys and value}
+            values = {**hidden, **values}
+
+        def apply():
+            updated = update_workbook(snapshot, verb, row_number, values,
+                                      lambda payload: self.store.backup(snapshot.path, payload))
+            return self.store.finish_source_change(updated, record, verb, values)
+
+        def log(result):
+            current = None
+            if verb == "add":
+                existing = {row.number for row in snapshot.rows}
+                current = next((row for row in result.snapshot.rows if row.number not in existing), None)
+            elif verb == "edit":
+                current = next((row for row in result.snapshot.rows if row.number == row_number), None)
+            changes = row_changes(snapshot.columns, prior.values if prior else None,
+                                  current.values if current else None, current.number if current else row_number)
+            return details(changes, location="scope_excel")
+
+        return self.with_audit(apply, "logged_" + verb, view, log)
 
     def _run_write(self, work, success, fail=None, expected=None):
         if self.write_busy:
@@ -1186,16 +1260,17 @@ class Window(QMainWindow):
         box.exec()
 
     def restore_record(self):
-        if not self.account.edits or not self.account.sees_sensitive:
+        if not self.account.deletes:
             return
         record = self.people.selected()
-        if record and record.overlay and self.view and any(item is record for item in self.view.records):
+        if record and record.overlay and record.source and self.view and any(item is record for item in self.view.records):
             snapshot = self.view.snapshot
-            self._run_write(self.with_audit(lambda: self.store.clear_record(snapshot, record), "logged_restore", self.view, record.token),
+            actor = self.actor()
+            self._run_write(lambda: self.store.clear_record(snapshot, record, actor=actor),
                             lambda view: self._apply(view, False), expected=self.view)
 
     def reset_local(self):
-        if not self.view or not self.account.manages:
+        if not self.view or not (self.account.controls_source and self.account.deletes):
             return
         box = QMessageBox(QMessageBox.Icon.Question, self.t("reset_local"), self.t("reset_question"), parent=self)
         confirm = box.addButton(self.t("reset_local"), QMessageBox.ButtonRole.AcceptRole)
@@ -1203,17 +1278,26 @@ class Window(QMainWindow):
         box.setDefaultButton(cancel)
         box.exec()
         if box.clickedButton() is confirm and self.view:
-            snapshot = self.view.snapshot
+            view, actor = self.source_view, self.actor()
+
+            def clear():
+                payload = details(reset_changes(view), location="scope_local",
+                                  note=message("audit_reset_count", count=view.local_count))
+                return self.store.clear(view.snapshot, audit=(actor, "logged_restore", payload))
+
             def finished(view):
                 self._apply(view, False)
                 self.notify(self.t("local_reset"))
-            self._run_write(self.with_audit(lambda: self.store.clear(snapshot), "logged_restore", self.view), finished, expected=self.view)
+            self._run_write(clear, finished, expected=self.view)
 
     @staticmethod
     def _extension(path, suffix):
         return path if path.suffix.lower() == suffix else path.with_name(path.name + suffix)
 
     def _destination_allowed(self, path):
+        if path.resolve().is_relative_to(self.store.directory.resolve()):
+            self._message("operation_error", self.t("protected_destination"))
+            return False
         if self.source_path:
             try:
                 same_file = path.samefile(self.source_path)
@@ -1225,14 +1309,16 @@ class Window(QMainWindow):
         return True
 
     def copy_backup(self):
-        if not self.view or not self.account.manages:
+        if not self.view or not (self.account.controls_source and self.account.exports):
             return
         path = self.view.snapshot.path
         choice, _ = QFileDialog.getSaveFileName(self, self.t("backup"), f"{path.stem}-recovery.xlsx", "Excel (*.xlsx)")
         if choice:
             destination = self._extension(Path(choice), ".xlsx")
             if self._destination_allowed(destination):
-                self._run_write(lambda: self.store.copy_backup(path, destination), lambda _: self.notify(self.t("recovery_saved")))
+                log = details(field_changes(path.name, {}, {"save_copy": destination.name}), location="dated_backups")
+                self._run_write(self.with_audit(lambda: self.store.copy_backup(path, destination), "logged_recovery",
+                                                self.view, log), lambda _: self.notify(self.t("recovery_saved")))
 
     def export_report(self):
         view = self.view
@@ -1260,13 +1346,18 @@ class Window(QMainWindow):
             records = filter_records(view.records, view.snapshot.columns, rules=rules, any_rule=any_match)
             rows = tuple(tuple(item.values[index] for index in projection) for item in records)
             export(Report(title, tuple(column.title(language) for column in selected), rows, language, layout), path)
+            return len(rows)
 
         def done(result, error):
             self.export_busy = False
             self.reports.set_busy(False)
             self.notify(self._reason(error) if error else self.t("exported"))
 
-        self.bus.submit(self.with_audit(work, "logged_export", view, title), done)
+        def log(count):
+            return details(field_changes(title, {}, {"save_copy": path.name}), location="reports",
+                           note=message("audit_written_rows", count=count))
+
+        self.bus.submit(self.with_audit(work, "logged_export", view, log), done)
 
     def export_meeting(self):
         view = self.view
@@ -1308,7 +1399,9 @@ class Window(QMainWindow):
             def export_files():
                 export_pack(path, view.snapshot.columns, rows, summary, pictures, language, begin, end, column, selection)
 
-            self.bus.submit(self.with_audit(export_files, "meeting_saved", view, path.name), completed)
+            log = details(field_changes(path.name, {}, {"save_copy": path.name}), location="meeting",
+                          note=message("audit_written_rows", count=len(rows)))
+            self.bus.submit(self.with_audit(export_files, "meeting_saved", view, log), completed)
 
         self.bus.submit(lambda: prepare_pack(view, keys, selection, begin, end, column), prepared)
 

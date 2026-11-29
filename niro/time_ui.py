@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
     QCheckBox, QDoubleSpinBox, QFileDialog, QLineEdit, QPlainTextEdit, QSpinBox, QTabWidget, QTimeEdit,
 )
 
+from .audit import message
 from .locale import PERSIAN_DIGITS
 from .office import Entry, iso_day, roster
 from .office_ui import OfficeDialog, RowsTable, actions, confirm, form_field, popup
@@ -169,7 +170,9 @@ class TimekeepingDialog(OfficeDialog):
         apply.clicked.connect(box.accept)
         cancel.clicked.connect(box.reject)
         if box.exec() == box.DialogCode.Accepted and self.current():
-            self.run(lambda: self.office.save(self.scope, entries, self.actor, "clock_saved", str(len(entries))),
+            names = {key: self.staff_label(person) for key, person in people.items()}
+            note = message("audit_written_rows", count=len(entries))
+            self.run(lambda: self.office.save(self.scope, entries, self.actor, "clock_saved", note, subjects=names),
                      lambda _: self.refresh())
 
     def edit_shift(self, personal):
@@ -230,7 +233,11 @@ class TimekeepingDialog(OfficeDialog):
         commit.clicked.connect(take)
         actions(layout, commit)
         if box.exec() == box.DialogCode.Accepted and self.current():
-            self.run(lambda: self.office.save(self.scope, (result,), self.actor, "shift_saved"), lambda _: self.refresh())
+            name = self.staff_label(person) if person else message("shift_calendar")
+            subjects = {result.subject: name}
+            baseline = {key: shift[key] for key in result.data}
+            self.run(lambda: self.office.save(self.scope, (result,), self.actor, "shift_saved",
+                                             subjects=subjects, baseline=baseline), lambda _: self.refresh())
 
     def add_leave(self):
         person = self.selected()
@@ -269,12 +276,17 @@ class TimekeepingDialog(OfficeDialog):
         save.clicked.connect(take)
         actions(layout, save)
         if box.exec() == box.DialogCode.Accepted and self.current():
-            self.run(lambda: self.office.save(self.scope, (result,), self.actor, "leave_saved", result.day), lambda _: self.refresh())
+            subjects = {result.subject: self.staff_label(person)}
+            self.run(lambda: self.office.save(self.scope, (result,), self.actor, "leave_saved", subjects=subjects),
+                     lambda _: self.refresh())
 
     def remove_leave(self):
         item = self.leave_table.chosen(self.saved_leaves)
-        if item and self.account.edits and self.current() and confirm(self, self.t("leave"), self.t("confirm_remove")):
-            self.run(lambda: self.office.remove(self.scope, item, self.actor, "leave_removed"), lambda _: self.refresh())
+        person = self.selected()
+        if item and person and self.account.edits and self.current() and confirm(self, self.t("leave"), self.t("confirm_remove")):
+            name = self.staff_label(person)
+            self.run(lambda: self.office.remove(self.scope, item, self.actor, "leave_removed", subject=name),
+                     lambda _: self.refresh())
 
     def edit_allowance(self):
         person, days = self.selected(), self.dates()
@@ -298,5 +310,6 @@ class TimekeepingDialog(OfficeDialog):
         if box.exec() == box.DialogCode.Accepted and self.current():
             entry = Entry("allowance", old.subject if old else person.tokens[0], start,
                           {"end": end, "minutes": round(hours.value() * 60)}, f"{start}/{end}")
-            self.run(lambda: self.office.save(self.scope, (entry,), self.actor, "allowance_saved", start),
+            subjects = {entry.subject: self.staff_label(person)}
+            self.run(lambda: self.office.save(self.scope, (entry,), self.actor, "allowance_saved", subjects=subjects),
                      lambda _: self.refresh())

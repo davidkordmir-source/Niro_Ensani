@@ -697,7 +697,7 @@ class ColumnsDialog(QDialog):
 class RecordDialog(QDialog):
     submitted = Signal(object)
 
-    def __init__(self, parent, language, columns, record, operation, choices=None, *, palette=None):
+    def __init__(self, parent, language, columns, record, operation, choices=None, *, palette=None, workbook_write=True):
         from .record_fields import DEFAULT_COMBO_COLUMNS, DateField, catalog_values, is_date_column
         from .workbook import label_key
 
@@ -773,7 +773,7 @@ class RecordDialog(QDialog):
             layout.addWidget(scroll, 1)
         self.scope = ComboBox()
         choices = [("local", self.t("scope_local"))]
-        if operation != "delete" or (record and record.source):
+        if workbook_write and (operation != "delete" or record and record.source):
             choices.append(("excel", self.t("scope_excel")))
         fill_options(self.scope, choices, "local")
         block = row_layout()

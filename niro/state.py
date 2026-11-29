@@ -15,6 +15,7 @@ import re
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
+from .audit import details, row_changes
 from .workbook import Snapshot, SourceRow, normalize
 
 
@@ -123,6 +124,7 @@ class Store:
                 id INTEGER PRIMARY KEY, created TEXT NOT NULL, actor TEXT NOT NULL, scope TEXT NOT NULL,
                 operation TEXT NOT NULL, detail BLOB NOT NULL
             )""")
+            db.execute("CREATE INDEX IF NOT EXISTS audit_scope ON audit(scope, id)")
 
     @contextmanager
     def _connection(self):
@@ -140,8 +142,8 @@ class Store:
                 for uid, value in db.execute("SELECT uid, payload FROM overlays WHERE workbook = ?", (key,))
             ]
 
-    def _write(self, key: str, updates: list[Overlay], removals: list[str]) -> None:
-        if not updates and not removals:
+    def _write(self, key: str, updates: list[Overlay], removals: list[str], audit=None) -> None:
+        if not updates and not removals and audit is None:
             return
         with self._connection() as db:
             db.executemany("DELETE FROM overlays WHERE workbook = ? AND uid = ?", ((key, uid) for uid in removals))
@@ -152,6 +154,9 @@ class Store:
                     "ambiguous": item.ambiguous,
                 }, ensure_ascii=False, separators=(",", ":")).encode()
                 db.execute("INSERT OR REPLACE INTO overlays VALUES (?, ?, ?)", (key, item.uid, _protect(packed)))
+            if audit is not None:
+                actor, operation, detail = audit
+                self.write_audit(db, actor, key, operation, detail)
 
     def backup_path(self, path: Path) -> Path:
         key = sha256(_path_key(path).encode()).hexdigest()
@@ -195,14 +200,34 @@ class Store:
                          for when, actor, action, detail in db.execute("""SELECT created,actor,operation,detail
                              FROM audit WHERE scope IN (?, '') ORDER BY id DESC""", (scope,)))
 
-    def clear(self, snapshot: Snapshot) -> View:
+    def audit_page(self, scope, *, before=None, limit=75):
         with self._connection() as db:
-            db.execute("DELETE FROM overlays WHERE workbook = ?", (namespace(snapshot),))
+            return tuple(db.execute("""SELECT id, created, actor, operation FROM audit
+                WHERE scope IN (?, '') AND id < ? ORDER BY id DESC LIMIT ?""",
+                (scope, before if before is not None else 2**63 - 1, limit)))
+
+    def audit_detail(self, scope, event_id):
+        with self._connection() as db:
+            row = db.execute("SELECT detail FROM audit WHERE scope IN (?, '') AND id=?",
+                             (scope, event_id)).fetchone()
+            return json.loads(_protect(row[0], decrypt=True)) if row else None
+
+    def clear(self, snapshot: Snapshot, *, audit=None) -> View:
+        key = namespace(snapshot)
+        with self._connection() as db:
+            db.execute("DELETE FROM overlays WHERE workbook = ?", (key,))
+            if audit is not None:
+                actor, operation, detail = audit
+                self.write_audit(db, actor, key, operation, detail)
         return self.view(snapshot)
 
-    def clear_record(self, snapshot: Snapshot, record: Record) -> View:
+    def clear_record(self, snapshot: Snapshot, record: Record, *, actor=None) -> View:
         if record.overlay:
-            self._write(namespace(snapshot), [], [record.overlay.uid])
+            source = record.source
+            changes = row_changes(snapshot.columns, record.values, source.values if source else None,
+                                  source.number if source else None)
+            audit = None if actor is None else (actor, "logged_restore", details(changes, location="scope_local"))
+            self._write(namespace(snapshot), [], [record.overlay.uid], audit)
         return self.view(snapshot)
 
     def finish_source_change(self, snapshot: Snapshot, record: Record | None,
@@ -216,14 +241,24 @@ class Store:
                 self._write(namespace(snapshot), [replace(item, changes=remaining)], [])
         return self.view(snapshot)
 
-    def change(self, view: View, operation: str, record: Record | None, values: dict[str, str]) -> View:
+    def change(self, view: View, operation: str, record: Record | None, values: dict[str, str], *, actor=None) -> View:
         snapshot = view.snapshot
         key = namespace(snapshot)
+        audit = None
+        if actor is not None:
+            previous = record.values if record else None
+            original = previous if previous is not None else ("",) * len(snapshot.columns)
+            current = None if operation == "delete" else tuple(
+                values.get(column.key, value) for column, value in zip(snapshot.columns, original))
+            changes = row_changes(snapshot.columns, previous, current,
+                                  record.source.number if record and record.source else None)
+            if changes:
+                audit = (actor, "logged_" + operation, details(changes, location="scope_local"))
         if operation == "add":
             item = Overlay(uuid4().hex, "addition", "", 0, {}, {}, values)
         elif record is not None and record.source is None:
             if operation == "delete":
-                self._write(key, [], [record.overlay.uid])
+                self._write(key, [], [record.overlay.uid], audit)
                 return self.view(snapshot)
             item = replace(record.overlay, changes={**record.overlay.changes, **values})
         else:
@@ -234,7 +269,7 @@ class Store:
             kind = "hide" if operation == "delete" else "edit"
             if kind == "edit" and not changes:
                 if record.overlay:
-                    self._write(key, [], [record.overlay.uid])
+                    self._write(key, [], [record.overlay.uid], audit)
                 return self.view(snapshot)
             unique_ids = _unique_ids(snapshot, anchor, view.identity_counts)
             ambiguous = False
@@ -246,7 +281,7 @@ class Store:
                 record.overlay.uid if record.overlay else uuid4().hex, kind, snapshot.revision,
                 source.number, anchor, unique_ids, changes, ambiguous,
             )
-        self._write(key, [item], [])
+        self._write(key, [item], [], audit)
         return self.view(snapshot)
 
     def view(self, snapshot: Snapshot) -> View:

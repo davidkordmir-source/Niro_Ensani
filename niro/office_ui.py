@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit, QSpinBox, QTabWidget, QTableView, QVBoxLayout, QWidget,
 )
 
+from .audit import column_names, details, field_changes, message, row_changes
 from .insights import date_label
 from .locale import number, translate
 from .office import EVENT_TYPES, Entry, deadline_column, iso_day, preview_edits, reminders, roster, workbook_issues
@@ -200,8 +201,10 @@ class OfficePage(QWidget):
         ]
         account = window.account
         visible = ("dossiers", "reminders", "timekeeping", "health", "query") if account.sees_sensitive else ("query",)
-        if account.manages:
-            visible = (*visible, "access", "audit")
+        if account.manages_accounts:
+            visible = (*visible, "access")
+        if account.reviews_history:
+            visible = (*visible, "audit")
         for index, (key, mark, go) in enumerate(item for item in choices if item[0] in visible):
             surface, panel = card()
             panel.addWidget(label(t(key), "sectionTitle", True))
@@ -219,7 +222,9 @@ class OfficePage(QWidget):
         if account.key:
             exit_session = button(t("signout"))
             exit_session.clicked.connect(window.close)
-            actions(layout, label(account.name, "muted", True), exit_session)
+            password = button(t("password_change"))
+            password.clicked.connect(window.open_password)
+            actions(layout, label(account.name, "muted", True), password, exit_session)
         layout.addStretch(1)
 
     def set_connected(self, enabled):
@@ -342,16 +347,20 @@ class DossierDialog(OfficeDialog):
 
         save.clicked.connect(check)
         if box.exec() == box.DialogCode.Accepted and self.current():
+            subjects = {request.subject: self.staff_label(person)}
+
             def persist():
                 content = chosen.read_bytes() if chosen else None
-                self.office.save(self.scope, (request,), self.actor, "dossier_saved", request.day, attachment=content)
+                self.office.save(self.scope, (request,), self.actor, "dossier_saved", attachment=content, subjects=subjects)
 
             self.run(persist, self.changed)
 
     def remove(self):
         entry = self.timeline.chosen(self.entries)
-        if entry and self.account.edits and self.current() and confirm(self, self.t("delete"), self.t("confirm_remove")):
-            self.run(lambda: self.office.remove(self.scope, entry, self.actor, "dossier_removed"), self.changed)
+        person = self.selected()
+        if entry and person and self.account.edits and self.current() and confirm(self, self.t("delete"), self.t("confirm_remove")):
+            subject = self.staff_label(person)
+            self.run(lambda: self.office.remove(self.scope, entry, self.actor, "dossier_removed", subject=subject), self.changed)
 
     def download(self):
         entry = self.timeline.chosen(self.entries)
@@ -361,9 +370,10 @@ class DossierDialog(OfficeDialog):
         if path and self.window._destination_allowed(Path(path)):
             def export():
                 atomic_file(Path(path), self.office.attachment(self.scope, entry))
-                self.office.store.audit(self.actor, self.scope, "attachment_saved", entry.day)
 
-            self.run(export, lambda _: self.window.notify(self.t("exported")))
+            log = details(field_changes(entry.data["file"], {}, {"save_copy": Path(path).name}), location="dossiers")
+            self.run(self.window.with_audit(export, "attachment_saved", self.view, log),
+                     lambda _: self.window.notify(self.t("exported")))
 
     def changed(self, result):
         self.refresh()
@@ -450,8 +460,8 @@ class QualityDialog(OfficeDialog):
         preview = button(self.t("batch_edit"))
         backup = button(self.t("dated_backups"))
         actions(self.content, preview, backup)
-        preview.setEnabled(self.account.edits)
-        backup.setEnabled(self.account.manages)
+        preview.setEnabled(self.account.writes_workbook)
+        backup.setEnabled(self.account.controls_source and self.account.exports)
         preview.clicked.connect(self.batch)
         backup.clicked.connect(self.backups)
         QTimer.singleShot(0, self.refresh)
@@ -464,7 +474,7 @@ class QualityDialog(OfficeDialog):
         self.total.setText(self.t("issues_count", count=self.num(len(values)), pending=self.num(self.view.pending)))
 
     def batch(self):
-        if not self.account.edits or not self.current():
+        if not self.account.writes_workbook or not self.current():
             return
         edit = BatchDialog(self.window)
         edit.exec()
@@ -474,7 +484,7 @@ class QualityDialog(OfficeDialog):
                 self.refresh()
 
     def backups(self):
-        if self.account.manages:
+        if self.account.controls_source and self.account.exports:
             RecoveryDialog(self.window).exec()
 
 
@@ -522,10 +532,10 @@ class BatchDialog(OfficeDialog):
         self.pending = values
         self.table.replace((self.num(row), old, new) for row, old, new in values)
         self.message(self.t("batch_count", count=self.num(len(values))))
-        self.save.setEnabled(bool(values and self.account.edits))
+        self.save.setEnabled(bool(values and self.account.writes_workbook))
 
     def commit(self):
-        if not self.pending or not self.account.edits or not self.current():
+        if not self.pending or not self.account.writes_workbook or not self.current():
             return
         if not confirm(self, self.t("batch_edit"), self.t("batch_count", count=self.num(len(self.pending)))):
             return
@@ -534,6 +544,13 @@ class BatchDialog(OfficeDialog):
         snapshot = self.view.snapshot
 
         def write():
+            if not self.account.deletes:
+                position = next(index for index, field in enumerate(snapshot.columns) if field.key == column)
+                for row in snapshot.rows:
+                    changed = edits.get(row.number)
+                    if changed and not row.formulas and not changed[column].strip() and not any(
+                            value.strip() for index, value in enumerate(row.values) if index != position):
+                        raise WorkbookError("access_denied")
             updated = update_workbook_cells(snapshot, edits, lambda payload: self.window.store.backup(snapshot.path, payload))
             return self.window.store.view(updated)
 
@@ -550,7 +567,18 @@ class BatchDialog(OfficeDialog):
             self.setEnabled(True)
             self.message(error)
 
-        self.window._run_write(self.window.with_audit(write, "batch_saved", self.view, str(len(edits))),
+        columns = snapshot.columns
+        names = column_names(columns)
+        original = {row.number: row.values for row in snapshot.rows if row.number in edits}
+
+        def log(result):
+            changes = []
+            for row in result.snapshot.rows:
+                if row.number in original:
+                    changes.extend(row_changes(columns, original[row.number], row.values, row.number, names=names))
+            return details(changes, location="scope_excel", note=message("audit_written_rows", count=len(edits)))
+
+        self.window._run_write(self.window.with_audit(write, "batch_saved", self.view, log),
                                saved, failed, expected=self.view)
 
 
@@ -570,10 +598,15 @@ class RecoveryDialog(OfficeDialog):
 
     def copy(self):
         version = self.table.chosen(self.versions)
-        if not version or not self.account.manages:
+        if not version or not (self.account.controls_source and self.account.exports):
             return
         path, _ = QFileDialog.getSaveFileName(self, self.t("save_copy"), self.path.stem + "-recovery.xlsx", "Excel (*.xlsx)")
         destination = self.window._extension(Path(path), ".xlsx") if path else None
         if destination and self.window._destination_allowed(destination):
-            self.run(lambda: self.window.store.copy_version(self.path, version, destination),
+            def copy():
+                self.window.store.copy_version(self.path, version, destination)
+
+            log = details(field_changes(self.path.name, {}, {"save_copy": destination.name}),
+                          location="dated_backups", note=version)
+            self.run(self.window.with_audit(copy, "logged_recovery", self.view, log),
                      lambda _: self.window.notify(self.t("recovery_saved")))

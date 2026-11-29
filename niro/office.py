@@ -8,12 +8,42 @@ from uuid import uuid4
 
 from PySide6.QtCore import QDate
 
+from .audit import details, field_changes, message
 from .record_fields import date_from_text, is_date_column
 from .state import _protect
 from .workbook import WorkbookError, normalize
 
 
 EVENT_TYPES = ("transfer", "promotion", "training", "contract", "document", "note")
+_ENTRY_FIELDS = {
+    "profile": {
+        "title": "field_title", "type": "field_kind", "notes": "field_note", "due": "expiry", "file": "attachment",
+    },
+    "punch": {"in": "clock_in", "out": "clock_out"},
+    "shift": {
+        "start": "shift_start", "end": "shift_end", "grace": "grace",
+        "weekdays": "working_days", "holidays": "audit_holidays",
+    },
+    "leave": {"end": "date_last", "minutes": "leave_minutes", "note": "field_note"},
+    "allowance": {"end": "date_last", "minutes": "allowance_minutes"},
+}
+
+
+def _entry_values(kind, day, data):
+    values = {"form_date": day} if day else {}
+    for key, value in data.items():
+        if kind == "profile" and key == "type":
+            value = message("event_" + value)
+        elif value is not None and (kind, key) in (("punch", "in"), ("punch", "out"), ("shift", "start"), ("shift", "end")):
+            hour, minute = divmod(value % 1440, 60)
+            time = f"{hour:02}:{minute:02}"
+            value = message("audit_next_day", time=time) if value >= 1440 else time
+        elif kind == "leave" and key == "minutes" and value == 0:
+            value = message("leave_day")
+        elif kind == "shift" and key == "weekdays":
+            value = [message("audit_weekday_" + str(day)) for day in value]
+        values[_ENTRY_FIELDS.get(kind, {}).get(key, key)] = value
+    return values
 
 
 def iso_day(day):
@@ -100,23 +130,49 @@ class OfficeStore:
             return tuple(Entry(kind, subject, day, json.loads(_protect(data, decrypt=True)), key)
                          for subject, key, day, data in cursor if people is None or subject in people)
 
-    def save(self, scope, entries, actor, action, detail="", *, attachment=None):
+    def save(self, scope, entries, actor, action, detail="", *, attachment=None, subjects=None, baseline=None):
         if not entries:
             return
         content = _protect(b"\x01" + attachment) if attachment is not None else None
-        records = ((scope, item.kind, item.subject, item.key, item.day,
-                    _protect(json.dumps(item.data, ensure_ascii=False).encode()), content) for item in entries)
+        subjects = subjects or {}
+        changes = []
         with self.store._connection() as db:
-            db.executemany("""INSERT INTO office VALUES (?,?,?,?,?,?,?)
-                ON CONFLICT(scope,kind,subject,entry_key) DO UPDATE SET
-                day=excluded.day, data=excluded.data, attachment=coalesce(excluded.attachment,office.attachment)""", records)
-            self.store.write_audit(db, actor, scope, action, detail)
+            db.execute("BEGIN IMMEDIATE")
+            for item in entries:
+                identity = scope, item.kind, item.subject, item.key
+                saved = self._saved(db, identity)
+                previous = saved or ("", baseline or {})
+                before = _entry_values(item.kind, *previous)
+                after = _entry_values(item.kind, item.day, item.data)
+                subject = subjects.get(item.subject) or item.subject
+                if item.day and item.kind == "punch" and isinstance(subject, str):
+                    subject = " · ".join(filter(None, (subject, item.day)))
+                changes.extend(field_changes(subject, before, after))
+                if attachment is not None and saved and before.get("attachment") == after.get("attachment"):
+                    changes.append((subject, "attachment", before.get("attachment"), message("audit_attachment_replaced")))
+                db.execute("""INSERT INTO office VALUES (?,?,?,?,?,?,?)
+                    ON CONFLICT(scope,kind,subject,entry_key) DO UPDATE SET
+                    day=excluded.day, data=excluded.data, attachment=coalesce(excluded.attachment,office.attachment)""",
+                    (*identity, item.day, _protect(json.dumps(item.data, ensure_ascii=False).encode()), content))
+            self.store.write_audit(db, actor, scope, action, details(changes, location="scope_local", note=detail))
 
-    def remove(self, scope, entry, actor, action):
+    def remove(self, scope, entry, actor, action, *, subject=""):
+        identity = scope, entry.kind, entry.subject, entry.key
         with self.store._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            saved = self._saved(db, identity)
+            if not saved:
+                return
             db.execute("DELETE FROM office WHERE scope=? AND kind=? AND subject=? AND entry_key=?",
-                       (scope, entry.kind, entry.subject, entry.key))
-            self.store.write_audit(db, actor, scope, action, entry.day)
+                       identity)
+            changes = field_changes(subject or entry.subject, _entry_values(entry.kind, *saved), {})
+            self.store.write_audit(db, actor, scope, action, details(changes, location="scope_local"))
+
+    @staticmethod
+    def _saved(db, identity):
+        saved = db.execute("SELECT day, data FROM office WHERE scope=? AND kind=? AND subject=? AND entry_key=?",
+                           identity).fetchone()
+        return (saved[0], json.loads(_protect(saved[1], decrypt=True))) if saved else None
 
     def attachment(self, scope, entry):
         with self.store._connection() as db:

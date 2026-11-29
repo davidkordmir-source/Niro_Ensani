@@ -94,17 +94,26 @@ def _self_test(app, system_font, output):
         new = update_workbook(snapshot, "add", None, draft, lambda data: store.backup(database, data))
         view = store.view(new)
         assert view.records[0].values[0] == "آزمایشی"
-        local = store.change(view, "edit", view.records[0], {snapshot.columns[0].key: "محلی"})
+        local = store.change(view, "edit", view.records[0], {snapshot.columns[0].key: "محلی"}, actor="Test operator")
         assert local.records[0].values[0] == "محلی"
         store.copy_backup(database, root / "recovery.xlsx")
         assert not read_workbook(root / "recovery.xlsx").rows
         access = Access(store)
         owner = access.save(Account(), "Test administrator", "test-room-admin", "admin", True, True)
         reader = access.save(owner, "Test reader", "test-room-reader", "reader", False, False)
+        manager = access.save(owner, "Test manager", "test-room-manager", "manager", False, False,
+                              workbook_write=False, deletion=False)
+        editor = access.save(manager, "Test editor", "test-room-editor", "editor", False, False,
+                             workbook_write=False, deletion=False)
         assert access.authenticate(reader.name, "test-room-reader") == reader
         assert city not in {col.key for col in visible_view(local, reader).snapshot.columns}
+        assert editor.supervisor == manager.key and editor.edits and not editor.writes_workbook
+        assert {item.key for item in access.managed_accounts(manager)} == {manager.key, editor.key}
         directory = OfficeStore(store)
         scope = namespace(local.snapshot)
+        original_edit = next(event for event in store.audit_page(scope) if event[3] == "logged_edit")
+        changes = store.audit_detail(scope, original_edit[0])["changes"]
+        assert changes[0][-2:] == ["آزمایشی", "محلی"]
         person = roster(local)[0]
         entry = Entry("profile", person.tokens[0], iso_day(today), {"type": "document", "title": "آزمون"})
         directory.save(scope, (entry,), owner.name, "dossier_saved", attachment=b"offline test")
@@ -312,7 +321,7 @@ def main() -> int:
     splash.show()
     windows = []
     def launch():
-        window = Window(store, settings, system_font, options.workbook if account.manages else None,
+        window = Window(store, settings, system_font, options.workbook if account.controls_source else None,
                         account=account, access=access)
         windows.append(window)
         window.show()

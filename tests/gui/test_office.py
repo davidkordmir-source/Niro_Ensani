@@ -77,6 +77,21 @@ class OfficeWorkflows(TestCase):
         self.assertEqual(punches[0].data, {"in": 502, "out": 1025})
         self.assertFalse(errors)
 
+    def test_activity_details_show_previous_dossier_and_clock_values(self):
+        subject = self.people[0].tokens[0]
+        names = {subject: self.people[0].name}
+        profile = Entry("profile", subject, "2026-11-28", {"type": "training", "title": "Initial training"})
+        self.office.save(self.scope, (profile,), "Test user", "dossier_saved", subjects=names)
+        changed = Entry("profile", subject, profile.day, {"type": "training", "title": "Updated training"}, profile.key)
+        self.office.save(self.scope, (changed,), "Test user", "dossier_saved", subjects=names)
+        old = Entry("punch", subject, profile.day, {"in": 8 * 60, "out": 17 * 60}, profile.day)
+        new = Entry("punch", subject, profile.day, {"in": 8 * 60 + 35, "out": 17 * 60}, profile.day)
+        self.office.save(self.scope, (old,), "Test user", "clock_saved", subjects=names)
+        self.office.save(self.scope, (new,), "Test user", "clock_saved", subjects=names)
+        clock_event, _, dossier_event, _ = self.store.audit_entries(self.scope)
+        self.assertEqual(clock_event[3]["changes"], [[self.people[0].name + " · " + profile.day, "clock_in", "08:00", "08:35"]])
+        self.assertEqual(dossier_event[3]["changes"], [[self.people[0].name, "field_title", "Initial training", "Updated training"]])
+
     def test_persian_search_drives_filtered_meeting_archive(self):
         question = "قراردادی‌های مالی که قراردادشان تا ۳۰ روز دیگر تمام می‌شود"
         result = suggest(question, self.view.snapshot.columns, distinct_values(self.view), self.today)

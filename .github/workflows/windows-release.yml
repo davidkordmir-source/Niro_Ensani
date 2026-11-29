@@ -57,8 +57,13 @@ jobs:
           git archive --format=zip --prefix="$folder/Source/" --output="$archive" HEAD
           mkdir -p "$RUNNER_TEMP/$folder"
           cp dist/NiroDesk-Setup-x64.exe* "$RUNNER_TEMP/$folder/"
+          guide="docs/$folder-User-Guide-fa.pdf"
+          if [ -f "$guide" ]; then
+            cp "$guide" dist/
+            cp "$guide" "$RUNNER_TEMP/$folder/"
+          fi
           cd "$RUNNER_TEMP"
-          zip -q -0 "$archive" "$folder/NiroDesk-Setup-x64.exe" "$folder/NiroDesk-Setup-x64.exe.sha256"
+          zip -q -0 "$archive" "$folder"/*
           unzip -tq "$archive"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
@@ -66,6 +71,7 @@ jobs:
           path: |
             dist/NiroDesk-Setup-x64.exe*
             dist/NiroDesk-Windows-x64-with-source.zip
+            dist/NiroDesk-*-User-Guide-fa.pdf
           if-no-files-found: error
 
   installed-smoke:
@@ -127,8 +133,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          shopt -s nullglob
+          guides=(installer/NiroDesk-*-User-Guide-fa.pdf)
           gh release create "$GITHUB_REF_NAME" \
             installer/NiroDesk-Windows-x64-with-source.zip \
             installer/NiroDesk-Setup-x64.exe installer/NiroDesk-Setup-x64.exe.sha256 \
+            "${guides[@]}" \
             --verify-tag --title "Niro Desk $GITHUB_REF_NAME" \
-            --notes "Download the ZIP to get the offline Windows x64 installer and full source code in one folder. Extract the archive, run NiroDesk-Setup-x64.exe, then connect your local XLSX workbook."
+            --notes "Download the ZIP for the offline Windows x64 installer and full source code. Extract it, run NiroDesk-Setup-x64.exe, then connect your local XLSX workbook. The Persian user guide is available as a separate PDF when included with the release."
