@@ -20,7 +20,7 @@ jobs:
         shell: bash
         run: |
           core="$RUNNER_TEMP/niro-core-requirements.txt"
-          grep -v '^PySide6-' requirements.txt > "$core"
+          grep -Ev '^(PySide6-|PyQt6)' requirements.txt > "$core"
           log="$RUNNER_TEMP/niro-core.log"
           if ! (python -m pip install -r "$core" && python -m unittest discover -s tests -v) 2>&1 | tee "$log"; then
             echo "::error title=Workbook and report checks::$(tail -12 "$log" | paste -sd ' ' -)"
@@ -103,6 +103,11 @@ jobs:
             $desktop = [Environment]::GetFolderPath('Desktop')
             if (!(Test-Path (Join-Path $desktop 'Niro Desk.lnk'))) { throw "Missing desktop shortcut" }
             if (!(Test-Path (Join-Path $root 'NiroDesk.exe'))) { throw "Missing native launcher" }
+            $runtime = Join-Path $root 'app/python.exe'
+            & $runtime -I -B (Join-Path $root 'app/niro/workbook_wizard.py') --self-test
+            if ($LASTEXITCODE -ne 0) { throw "Tkinter connection wizard failed with exit code $LASTEXITCODE" }
+            & $runtime -I -B (Join-Path $root 'app/report_viewer/preview.py') --self-test
+            if ($LASTEXITCODE -ne 0) { throw "PyQt6 report viewer failed with exit code $LASTEXITCODE" }
             $result = Join-Path $env:RUNNER_TEMP "niro-smoke.txt"
             $log = Join-Path $env:RUNNER_TEMP "niro-native.log"
             & "$root/app/python.exe" -I -B -X faulthandler "$root/app/launch.py" --self-test --test-output "$result" 2>&1 | Tee-Object -FilePath $log

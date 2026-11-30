@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QItemSelectionModel, QSize, Qt, Signal
 from PySide6.QtWidgets import (
-    QButtonGroup, QFrame, QGridLayout, QLineEdit, QScrollArea, QSizePolicy, QToolButton, QVBoxLayout, QWidget,
+    QButtonGroup, QFrame, QGridLayout, QLineEdit, QScrollArea, QSizePolicy, QSplitter, QTabWidget,
+    QToolButton, QVBoxLayout, QWidget,
 )
 
 from .filters import NO_VALUE, Rule
@@ -12,7 +13,7 @@ from .locale import number, translate
 from .theme import FONT_NAMES, THEMES, interface_font
 from .visuals import preview_icon
 from .widgets import (
-    ColumnsDialog, ComboBox, DistinctValuesCombo, ElidedLabel, Hero, Metric, RuleEditor, TablePanel, button, card, field,
+    ColumnsDialog, ComboBox, DistinctValuesCombo, ElidedLabel, Metric, RuleEditor, TablePanel, button, card, field,
     fill_options, icon, label, row_layout, section_header,
 )
 from .workbook import is_companion
@@ -21,7 +22,7 @@ from .workbook import is_companion
 def _page_layout(page):
     page.setObjectName("page")
     layout = QVBoxLayout(page)
-    layout.setContentsMargins(27, 11, 27, 17)
+    layout.setContentsMargins(25, 15, 25, 15)
     layout.setSpacing(13)
     return layout
 
@@ -64,9 +65,23 @@ class PeoplePage(QWidget):
         self.add_button = button(self.t("add"), "primary")
         self.add_button.setEnabled(False)
         layout.addWidget(section_header(self.t("people"), self.t("people_lead"), self.add_button))
-        self.hero = Hero(palette)
-        layout.addWidget(self.hero)
-        stats = row_layout(11)
+        stats = row_layout(9)
+        source, summary = card()
+        summary.setContentsMargins(13, 7, 13, 7)
+        source_line = row_layout(9)
+        self.source_mark = label()
+        self.source_mark.setFixedSize(39, 39)
+        self.source_mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        source_line.addWidget(self.source_mark)
+        captions = QVBoxLayout()
+        captions.setSpacing(1)
+        self.source_title = ElidedLabel("sectionTitle")
+        self.source_hint = ElidedLabel("smallMuted")
+        captions.addWidget(self.source_title)
+        captions.addWidget(self.source_hint)
+        source_line.addLayout(captions, 1)
+        summary.addLayout(source_line)
+        stats.addWidget(source, 2)
         self.metrics = (
             Metric(self.t("records_metric"), "people", language),
             Metric(self.t("columns_metric"), "excel", language),
@@ -79,35 +94,34 @@ class PeoplePage(QWidget):
         self.pending.hide()
         layout.addWidget(self.pending)
         self.extra_filters = QWidget()
-        selected = row_layout(8)
+        selected = QVBoxLayout()
         selected.setContentsMargins(0, 0, 0, 0)
+        selected.setSpacing(6)
         self.extra_filters.setLayout(selected)
-        selected.addWidget(label(self.t("query_notice"), "smallMuted", True), 1)
+        selected.addWidget(label(self.t("query_notice"), "smallMuted", True))
         clear = button(self.t("clear_selection"))
         clear.clicked.connect(self.clear_extra_filters)
         selected.addWidget(clear)
         self.extra_filters.hide()
-        layout.addWidget(self.extra_filters)
-
+        workspace = row_layout(9)
         pane, panel = card()
         pane.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
         top = row_layout(8)
         top.addWidget(label(self.t("directory"), "sectionTitle"))
         self.count = label(self.t("record_count", count=number(language, 0)), "chip")
         top.addWidget(self.count, 0, Qt.AlignmentFlag.AlignVCenter)
-        top.addStretch()
+        top.addStretch(1)
+        panel.addLayout(top)
         self.edit_button = button(self.t("edit"))
         self.delete_button = button(self.t("delete"), "danger")
         self.restore_button = button(self.t("restore_row"))
         self.dossier_button = button(self.t("dossiers"))
         self.dossier_button.clicked.connect(self.dossier_requested)
         self.restore_button.hide()
-        top.addWidget(self.restore_button)
-        top.addWidget(self.edit_button)
-        top.addWidget(self.delete_button)
-        panel.addLayout(top)
-
-        search = row_layout(8)
+        filters, filter_panel = card()
+        filters.setMinimumWidth(200)
+        filters.setMaximumWidth(236)
+        filter_panel.addWidget(label(self.t("desk_filters"), "sectionTitle", True))
         self.term = QLineEdit()
         self.term.setPlaceholderText(self.t("search"))
         self.term.setAccessibleName(self.t("search"))
@@ -115,27 +129,34 @@ class PeoplePage(QWidget):
         self.search_icon = self.term.addAction(icon("search", palette.muted, 17), QLineEdit.ActionPosition.LeadingPosition)
         self.search_column = ComboBox()
         self.search_column.setAccessibleName(self.t("directory_column"))
-        self.search_column.setMinimumWidth(145)
-        self.search_column.setMaximumWidth(274)
+        self.search_column.setSizeAdjustPolicy(ComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.search_column.setMinimumContentsLength(12)
         self.search_column.setToolTip(self.t("directory_column"))
         fill_options(self.search_column, [("", self.t("any_column"))])
         self.search_value = DistinctValuesCombo(self.t("directory_value"), clear_option=True, blank_label=self.t("empty_cells"))
-        self.search_value.setMinimumWidth(145)
-        self.search_value.setMaximumWidth(274)
         self.search_value.setEnabled(False)
-        search.addWidget(self.term, 2)
-        search.addWidget(self.search_column)
-        search.addWidget(self.search_value, 1)
-        panel.addLayout(search)
+        filter_panel.addWidget(self.term)
+        field(filter_panel, self.t("directory_column"), self.search_column, 0)
+        field(filter_panel, self.t("directory_value"), self.search_value, 0)
+        reset = button(self.t("desk_clear_filters"))
+        reset.clicked.connect(self.clear_filters)
+        filter_panel.addWidget(reset)
+        filter_panel.addWidget(self.extra_filters)
+        filter_panel.addStretch()
         record_actions = row_layout(7)
         record_actions.addWidget(self.dossier_button)
+        record_actions.addWidget(self.edit_button)
+        record_actions.addWidget(self.delete_button)
+        record_actions.addWidget(self.restore_button)
         record_actions.addStretch(1)
         panel.addLayout(record_actions)
         self.table = TablePanel()
         self.table.view.setAccessibleName(self.t("directory"))
         self.table.view.horizontalHeader().setSectionsClickable(True)
         panel.addWidget(self.table, 1)
-        layout.addWidget(pane, 1)
+        workspace.addWidget(filters)
+        workspace.addWidget(pane, 1)
+        layout.addLayout(workspace, 1)
 
         self.add_button.clicked.connect(self.add_person)
         self.edit_button.clicked.connect(self.edit_person)
@@ -150,6 +171,17 @@ class PeoplePage(QWidget):
         self.table.view.selectionModel().selectionChanged.connect(self._selection)
         self._selection()
         self.recolor(palette)
+
+    def set_source(self, name, hint, status):
+        self.source_title.setText(name)
+        self.source_hint.setText(hint)
+        self.source_mark.setToolTip(status)
+
+    def clear_filters(self):
+        self.term.clear()
+        self.search_column.setCurrentIndex(0)
+        self.select_value(None)
+        self.clear_extra_filters.emit()
 
     def _selection(self):
         record = self.selected()
@@ -226,16 +258,20 @@ class PeoplePage(QWidget):
         if selected_token:
             new_index = next((index for index, record in enumerate(records) if record.token == selected_token and record.values == selected.values), -1)
             if new_index >= 0:
-                self.table.view.selectRow(new_index)
+                flags = QItemSelectionModel.SelectionFlag
+                self.table.view.selectionModel().setCurrentIndex(
+                    self.table.model.index(new_index, 0), flags.ClearAndSelect | flags.Rows)
         self._selection()
 
     def recolor(self, palette):
-        self.hero.recolor(palette)
+        self.source_mark.setStyleSheet(f"background: {palette.soft}; border-radius: 10px;")
+        self.source_mark.setPixmap(icon("excel", palette.accent, 21).pixmap(21, 21))
         self.search_icon.setIcon(icon("search", palette.muted, 17))
         self.table.recolor(palette)
         for item, name, color in (
             (self.add_button, "plus", "#ffffff"), (self.edit_button, "edit", palette.accent),
             (self.delete_button, "delete", palette.warning), (self.restore_button, "check", palette.accent),
+            (self.dossier_button, "briefcase", palette.accent),
         ):
             item.setIcon(icon(name, color, 17))
         for metric in self.metrics:
@@ -245,6 +281,7 @@ class PeoplePage(QWidget):
 class ReportPage(QWidget):
     rules_changed = Signal()
     export_requested = Signal()
+    preview_requested = Signal()
 
     def __init__(self, language, palette):
         super().__init__()
@@ -257,11 +294,10 @@ class ReportPage(QWidget):
         self.editors = []
         self.can_export = True
         self.export_busy = False
+        self.preview_busy = False
         self.report_ready = False
 
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        layout = _scroll(outer)
+        layout = _page_layout(self)
         self.export_button = button(self.t("export"), "primary")
         self.export_button.setEnabled(False)
         self.export_button.clicked.connect(self.export_requested)
@@ -278,8 +314,16 @@ class ReportPage(QWidget):
         header_layout.addWidget(section_header(self.t("reports"), self.t("reports_lead"), self.export_button), 1)
         layout.addWidget(header)
 
+        workspace = QSplitter(Qt.Orientation.Horizontal)
+        workspace.setChildrenCollapsible(False)
+        workspace.setHandleWidth(8)
+        layout.addWidget(workspace, 1)
+        editor_scroll = QScrollArea()
+        editor_scroll.setWidgetResizable(True)
+        editor_scroll.setMinimumWidth(332)
+        editor_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         filters, body = card()
-        top = row_layout(10)
+        body.addWidget(label(self.t("desk_report_setup"), "sectionTitle"))
         self.title = QLineEdit()
         self.title.setMaxLength(160)
         self.title.setPlaceholderText(self.t("report_default"))
@@ -289,9 +333,8 @@ class ReportPage(QWidget):
         fill_options(self.style, [(key, self.t(key)) for key in ("formal", "modern")])
         self.format = ComboBox()
         fill_options(self.format, [("." + key, self.t(key)) for key in ("xlsx", "docx", "pptx", "csv")])
-        field(top, self.t("report_name"), self.title, 3)
-        field(top, self.t("report_columns"), self.column_button)
-        body.addLayout(top)
+        field(body, self.t("report_name"), self.title, 0)
+        field(body, self.t("report_columns"), self.column_button, 0)
         output = row_layout(10)
         field(output, self.t("style"), self.style)
         field(output, self.t("format"), self.format)
@@ -309,45 +352,42 @@ class ReportPage(QWidget):
         self.combine.currentIndexChanged.connect(self.rules_changed)
         self.add_rule_button = button(self.t("add_rule"))
         self.add_rule_button.clicked.connect(lambda: self.add_rule())
-        controls.addWidget(self.combine)
         controls.addWidget(self.add_rule_button)
         body.addLayout(controls)
-        self.rule_list = QScrollArea()
-        self.rule_list.setWidgetResizable(True)
-        self.rule_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        body.addWidget(self.combine)
         self.rule_container = QWidget()
         self.rule_stack = QVBoxLayout(self.rule_container)
         self.rule_stack.setContentsMargins(0, 0, 0, 0)
         self.rule_stack.setSpacing(5)
-        self.rule_stack.addStretch()
-        self.rule_list.setWidget(self.rule_container)
-        self.rule_list.hide()
-        body.addWidget(self.rule_list)
+        self.rule_container.hide()
+        body.addWidget(self.rule_container)
         self.hint = label("", "warning", True)
         self.hint.hide()
         body.addWidget(self.hint)
-        layout.addWidget(filters)
+        body.addStretch(1)
+        editor_scroll.setWidget(filters)
+        workspace.addWidget(editor_scroll)
 
         preview, inside = card()
-        heading = row_layout()
-        heading.addWidget(label(self.t("preview"), "sectionTitle"))
-        heading.addStretch()
+        heading = row_layout(7)
+        heading.addWidget(label(self.t("preview"), "sectionTitle", True), 1)
         self.total = label("", "chip")
         heading.addWidget(self.total)
+        self.preview_button = button(self.t("desk_preview_full"))
+        self.preview_button.setEnabled(False)
+        self.preview_button.clicked.connect(self.preview_requested)
+        heading.addWidget(self.preview_button)
         inside.addLayout(heading)
         self.table = TablePanel()
-        self.table.setMinimumHeight(300)
+        self.table.setMinimumHeight(200)
         self.table.view.setAccessibleName(self.t("preview"))
         inside.addWidget(self.table, 1)
-        layout.addWidget(preview, 1)
+        workspace.addWidget(preview)
+        workspace.setStretchFactor(0, 0)
+        workspace.setStretchFactor(1, 1)
+        workspace.setSizes([379, 900])
         self.recolor(palette)
         self.update_column_button()
-
-    def _rule_height(self):
-        self.rule_list.setVisible(bool(self.editors))
-        if self.editors:
-            row = self.editors[0].sizeHint().height()
-            self.rule_list.setFixedHeight(min(218, len(self.editors) * (max(row, 44) + 5)))
 
     def add_rule(self, rule=None, notify=True):
         if not self.columns:
@@ -357,8 +397,8 @@ class ReportPage(QWidget):
         item.changed.connect(self.rules_changed)
         item.removed.connect(lambda: self.remove_rule(item))
         self.editors.append(item)
-        self.rule_stack.insertWidget(self.rule_stack.count() - 1, item)
-        self._rule_height()
+        self.rule_stack.addWidget(item)
+        self.rule_container.show()
         if notify:
             self.rules_changed.emit()
 
@@ -367,7 +407,7 @@ class ReportPage(QWidget):
         self.rule_stack.removeWidget(item)
         item.hide()
         item.deleteLater()
-        self._rule_height()
+        self.rule_container.setVisible(bool(self.editors))
         if notify:
             self.rules_changed.emit()
 
@@ -427,6 +467,10 @@ class ReportPage(QWidget):
         self.export_button.setEnabled(self.can_export and self.report_ready and not busy)
         self.export_button.setText(self.t("working_export" if busy else "export"))
 
+    def set_preview_busy(self, busy):
+        self.preview_busy = busy
+        self.preview_button.setEnabled(self.report_ready and not busy)
+
     def present(self, records, connected, preview_limit=120):
         chosen, positions = self.projection()
         error = self.rules_error()
@@ -434,6 +478,7 @@ class ReportPage(QWidget):
         self.hint.setText(self.t(error or "select_columns_error"))
         self.report_ready = connected and bool(chosen) and not error
         self.export_button.setEnabled(self.can_export and self.report_ready and not self.export_busy)
+        self.preview_button.setEnabled(self.report_ready and not self.preview_busy)
         empty = "no_source" if not connected else "select_columns_error" if not chosen else "no_report"
         self.table.present(chosen, records[:preview_limit], self.language, self.t(empty), positions=positions)
         self.total.setText(self.t("preview_count", shown=number(self.language, min(len(records), preview_limit)),
@@ -446,6 +491,7 @@ class ReportPage(QWidget):
         self.report_badge.setStyleSheet(f"background: {palette.soft}; border: 1px solid {palette.line}; border-radius: 13px;")
         self.report_badge.setPixmap(icon("reports", palette.accent, 26).pixmap(26, 26))
         self.export_button.setIcon(icon("download", "#ffffff", 17))
+        self.preview_button.setIcon(icon("reports", palette.accent, 17))
         self.add_rule_button.setIcon(icon("plus", palette.accent, 17))
         for rule in self.editors:
             rule.recolor(palette)
@@ -493,10 +539,22 @@ class SettingsPage(QWidget):
         super().__init__()
         self.language = language
         self.t = lambda key, **values: translate(language, key, **values)
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        layout = _scroll(outer)
+        layout = _page_layout(self)
         layout.addWidget(section_header(self.t("settings"), self.t("settings_lead")))
+        self.sections = QTabWidget()
+        layout.addWidget(self.sections, 1)
+
+        def section(key):
+            page = QWidget()
+            wrap = QVBoxLayout(page)
+            wrap.setContentsMargins(0, 0, 0, 0)
+            body = _scroll(wrap)
+            self.sections.addTab(page, self.t(key))
+            return body
+
+        appearance_tab = section("appearance")
+        workbook_tab = section("excel_source")
+        recovery_tab = section("local_data")
 
         source, panel = card()
         panel.addWidget(label(self.t("excel_source"), "sectionTitle"))
@@ -573,8 +631,9 @@ class SettingsPage(QWidget):
             swatches.addWidget(pick, index // 4, index % 4)
             self.themes[key] = pick
         panel.addLayout(swatches)
-        layout.addWidget(appearance)
-        layout.addWidget(source)
+        appearance_tab.addWidget(appearance)
+        appearance_tab.addStretch()
+        workbook_tab.addWidget(source)
 
         form_fields, panel = card()
         panel.addWidget(label(self.t("combo_setup"), "sectionTitle"))
@@ -586,7 +645,8 @@ class SettingsPage(QWidget):
         selection.addWidget(self.combo_count, 1)
         selection.addWidget(self.combo_button)
         panel.addLayout(selection)
-        layout.addWidget(form_fields)
+        workbook_tab.addWidget(form_fields)
+        workbook_tab.addStretch()
 
         security, panel = card()
         panel.addWidget(label(self.t("local_data"), "sectionTitle"))
@@ -600,8 +660,8 @@ class SettingsPage(QWidget):
         actions.addWidget(self.backup_button, 0, Qt.AlignmentFlag.AlignLeading)
         actions.addWidget(self.reset_button, 0, Qt.AlignmentFlag.AlignLeading)
         panel.addLayout(actions)
-        layout.addWidget(security)
-        layout.addStretch()
+        recovery_tab.addWidget(security)
+        recovery_tab.addStretch()
 
         connect.clicked.connect(self.connect_source)
         blank.clicked.connect(self.create_template)

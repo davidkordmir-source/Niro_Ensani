@@ -11,9 +11,9 @@ import sqlite3
 from PySide6.QtCore import (
     QDate, QEasingCurve, QObject, QPropertyAnimation, QRunnable, QSettings, QStandardPaths, QThreadPool, QTimer, Qt, Signal, Slot,
 )
-from PySide6.QtGui import QIcon
+from PySide6.QtGui import QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QFileDialog, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QMainWindow, QMessageBox,
+    QApplication, QFileDialog, QFrame, QGraphicsOpacityEffect, QMainWindow, QMessageBox,
     QStackedWidget, QVBoxLayout, QWidget,
 )
 
@@ -25,6 +25,8 @@ from .audit import column_names, details, field_changes, message, reset_changes,
 from .catalog import distinct_values, report_filename
 from .dashboard import DashboardPage, summarize
 from .dashboard_tools import LayoutDialog, PhraseDialog, ResultsDialog, export_pack, meeting_settings, pack_charts, prepare_pack
+from .desktop_chrome import CommandDialog, WorkspaceChrome
+from .desktop_tools import DesktopTools
 from .filters import Rule, filter_records
 from .insights import evaluate, load_dataset, prepare_profile, save_attendance, tr as insight_text
 from .insights_page import AnalyticsPage, SourceDialog
@@ -36,11 +38,15 @@ from .record_fields import DEFAULT_COMBO_COLUMNS
 from .reports import Report, export
 from .schema import PROFILE_SHEET
 from .state import Store, namespace
-from .theme import ASSETS, FONT_NAMES, THEMES, application_palette, interface_font, style
+from .theme import ASSETS, DEFAULT_THEME, FONT_NAMES, THEMES, application_palette, interface_font, style
 from .time_ui import TimekeepingDialog
-from .visuals import brandmark
 from .widgets import ColumnsDialog, ElidedLabel, RecordDialog, button, icon, label, row_layout
 from .workbook import WorkbookError, group_key, make_template, normalize, read_workbook, stamp, update_workbook
+
+
+def _report_rows(view, indexes, rules, any_match):
+    records = filter_records(view.records, view.snapshot.columns, rules=rules, any_rule=any_match)
+    return tuple(tuple(item.values[index] for index in indexes) for item in records)
 
 
 class _Job(QRunnable):
@@ -95,8 +101,8 @@ class Window(QMainWindow):
         self.system_font = system_font
         self.language = settings.value("language", "fa", str)
         self.language = self.language if self.language in ("fa", "en") else "fa"
-        self.theme = settings.value("theme", "violet", str)
-        self.theme = self.theme if self.theme in THEMES else "violet"
+        self.theme = settings.value("theme", DEFAULT_THEME, str)
+        self.theme = self.theme if self.theme in THEMES else DEFAULT_THEME
         self.font_key = settings.value("font", "vazir", str)
         self.font_key = self.font_key if self.font_key in FONT_NAMES else "vazir"
         self.display_name = settings.value("name", "", str)
@@ -123,6 +129,8 @@ class Window(QMainWindow):
         self.sync_busy = False
         self.write_busy = False
         self.export_busy = False
+        self.preview_busy = False
+        self.closing = False
         self.filter_busy = False
         self.filter_revision = 0
         self.filter_queued = False
@@ -133,6 +141,8 @@ class Window(QMainWindow):
         self.reminder_busy = False
         self.reminder_count = 0
         self.bus = TaskBus(self)
+        self.desktop_tools = DesktopTools(self)
+        QShortcut(QKeySequence("Ctrl+K"), self).activated.connect(self.open_commands)
         self.audit_error.connect(self._notify_audit_error, Qt.ConnectionType.QueuedConnection)
         self.filter_timer = QTimer(self)
         self.filter_timer.setSingleShot(True)
@@ -178,83 +188,23 @@ class Window(QMainWindow):
     def _build(self):
         self._finish_transition()
         root = QWidget()
-        horizontal = QHBoxLayout(root)
-        horizontal.setContentsMargins(0, 0, 0, 0)
-        horizontal.setSpacing(0)
-
-        sidebar = QFrame()
-        sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(230)
-        rail = QVBoxLayout(sidebar)
-        rail.setContentsMargins(17, 21, 17, 17)
-        rail.setSpacing(10)
-        brand = row_layout(11)
-        self.brand_mark = label()
-        brand.addWidget(self.brand_mark)
-        brand_copy = QVBoxLayout()
-        brand_copy.setSpacing(0)
-        self.brand = ElidedLabel("brandName")
-        brand_copy.addWidget(self.brand)
-        brand_copy.addWidget(label(self.t("product"), "sidebarMuted"))
-        brand.addLayout(brand_copy, 1)
-        rail.addLayout(brand)
-        rail.addSpacing(21)
-
-        self.navigation = QButtonGroup(sidebar)
-        self.nav = {}
-        for key in ("dashboard", "analytics", "people", "office", "attendance", "reports", "settings"):
-            if key in ("analytics", "attendance") and not self.account.sees_sensitive:
-                continue
-            item = button(self.t(key), "nav")
-            item.setCheckable(True)
-            item.setMinimumHeight(46)
-            item.setIcon(icon(key, self.colors.sidebar_text))
-            item.clicked.connect(lambda checked, page=key: self.set_page(page))
-            self.navigation.addButton(item)
-            self.nav[key] = item
-            rail.addWidget(item)
-        rail.addStretch()
-
-        source = QFrame()
-        source.setObjectName("sourceBox")
-        source_body = QVBoxLayout(source)
-        source_body.setContentsMargins(13, 13, 13, 13)
-        source_body.setSpacing(7)
-        source_title = row_layout(6)
-        self.source_icon = label()
-        source_title.addWidget(self.source_icon)
-        source_title.addWidget(label(self.t("excel_source")))
-        source_title.addStretch()
-        source_body.addLayout(source_title)
-        self.source_file = ElidedLabel("sidebarMuted")
-        source_body.addWidget(self.source_file)
-        self.link_button = button(self.t("open_source"), "sidebarAction")
-        self.link_button.clicked.connect(self.choose_file)
-        source_body.addWidget(self.link_button)
-        rail.addWidget(source)
-        version = label(f"Niro Desk {__version__}", "sidebarMuted")
-        version.setLayoutDirection(Qt.LayoutDirection.LeftToRight)
-        version.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        rail.addWidget(version)
-        horizontal.addWidget(sidebar)
-
-        stage = QWidget()
-        stage.setObjectName("stage")
-        body = QVBoxLayout(stage)
+        root.setObjectName("stage")
+        body = QVBoxLayout(root)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
-        bar = row_layout(8)
-        bar.setContentsMargins(27, 12, 27, 6)
-        self.breadcrumb = label("", "smallMuted")
-        bar.addWidget(self.breadcrumb, 1)
-        self.offline = label()
-        bar.addWidget(self.offline)
-        bar.addWidget(label(self.t("offline"), "smallMuted"))
-        self.lang_button = button("EN" if self.language == "fa" else "فارسی")
-        self.lang_button.setAccessibleName(self.t("language"))
-        self.lang_button.clicked.connect(lambda: self.set_language("en" if self.language == "fa" else "fa"))
-        bar.addWidget(self.lang_button)
-        body.addLayout(bar)
+        page_keys = (
+            key for key in ("dashboard", "people", "analytics", "office", "attendance", "reports", "settings")
+            if self.account.sees_sensitive or key not in ("analytics", "attendance")
+        )
+        self.chrome = WorkspaceChrome(self.language, page_keys)
+        self.chrome.page_requested.connect(self.set_page)
+        self.chrome.source_requested.connect(self.choose_file)
+        self.chrome.commands_requested.connect(self.open_commands)
+        self.chrome.language_requested.connect(lambda: self.set_language("en" if self.language == "fa" else "fa"))
+        self.chrome.compact(self.width() < 1040)
+        self.nav = self.chrome.tabs
+        self.link_button = self.chrome.source
+        body.addWidget(self.chrome)
 
         self.stack = QStackedWidget()
         self.pages = {}
@@ -276,16 +226,27 @@ class Window(QMainWindow):
                 page.setParent(self.stack)
                 page.hide()
         body.addWidget(self.stack, 1)
-        bar = row_layout(6)
-        bar.setContentsMargins(28, 3, 28, 10)
+        status = QFrame()
+        status.setObjectName("deskStatus")
+        bar = row_layout(9)
+        bar.setContentsMargins(25, 5, 25, 5)
+        status.setLayout(bar)
         self.dot = label("●")
         bar.addWidget(self.dot)
         self.status_text = label("", "smallMuted")
         bar.addWidget(self.status_text)
+        self.source_file = ElidedLabel("smallMuted")
+        self.source_file.setMaximumWidth(208)
+        bar.addWidget(self.source_file)
         self.status_detail = ElidedLabel("smallMuted")
         bar.addWidget(self.status_detail, 1)
-        body.addLayout(bar)
-        horizontal.addWidget(stage, 1)
+        self.offline = label()
+        bar.addWidget(self.offline)
+        bar.addWidget(label(self.t("offline"), "smallMuted"))
+        version = label(f"Niro Desk {__version__}", "smallMuted")
+        version.setLayoutDirection(Qt.LayoutDirection.LeftToRight)
+        bar.addWidget(version)
+        body.addWidget(status)
 
         self.dashboard.choose_charts.connect(self._configure_dashboard_charts)
         self.dashboard.choose_layout.connect(self._configure_layout)
@@ -293,6 +254,8 @@ class Window(QMainWindow):
         self.dashboard.selection_cleared.connect(self._clear_chart_selection)
         self.dashboard.open_selection.connect(self._open_chart_results)
         self.dashboard.meeting_requested.connect(self.export_meeting)
+        self.dashboard.open_source.connect(self.choose_file)
+        self.dashboard.open_personnel.connect(lambda: self.set_page("people"))
         self.people.connect_source.connect(self.choose_file)
         self.people.dossier_requested.connect(self.open_selected_dossier)
         self.people.clear_extra_filters.connect(self.clear_directory_rules)
@@ -310,6 +273,8 @@ class Window(QMainWindow):
         self.attendance.remove.connect(lambda: self._attendance_dialog("remove"))
         self.reports.rules_changed.connect(self._plan_filter)
         self.reports.export_requested.connect(self.export_report)
+        self.reports.preview_requested.connect(self.preview_report)
+        self.reports.set_preview_busy(self.preview_busy or self.desktop_tools.active("report"))
         self.options.connect_source.connect(self.choose_file)
         self.options.create_template.connect(self.create_file)
         self.options.sheet_changed.connect(self.choose_sheet)
@@ -328,8 +293,6 @@ class Window(QMainWindow):
         self._clear_notice()
 
     def _recolor(self):
-        self.brand_mark.setPixmap(brandmark(self.colors, 49))
-        self.source_icon.setPixmap(icon("excel", self.colors.mint, 18).pixmap(18, 18))
         self.offline.setPixmap(icon("shield", self.colors.good, 17).pixmap(17, 17))
         self._color_navigation()
         for page in self.pages.values():
@@ -339,9 +302,35 @@ class Window(QMainWindow):
         self._draw_source()
 
     def _color_navigation(self):
-        for key, item in self.nav.items():
-            color = "#ffffff" if self.colors.graphic and key == self.page_key else self.colors.sidebar_text
-            item.setIcon(icon("briefcase" if key == "office" else key, color))
+        self.chrome.recolor(self.colors, self.page_key)
+
+    def resizeEvent(self, event):
+        if hasattr(self, "chrome"):
+            self.chrome.compact(event.size().width() < 1040)
+        super().resizeEvent(event)
+
+    def open_commands(self):
+        commands = [(self.t(key), "briefcase" if key == "office" else key, lambda page=key: self.set_page(page))
+                    for key in self.nav]
+        if self.account.controls_source:
+            commands.append((self.link_button.text(), "excel", self.choose_file))
+        if self.view and self.account.edits and self.view.snapshot.columns:
+            commands.append((self.t("add"), "plus", self._quick_add))
+        if self.view and self.view.snapshot.columns:
+            commands.append((self.t("query"), "search", self.open_phrase))
+        dialog = CommandDialog(self, commands, self._search_person if self.view else None)
+        if dialog.exec() == dialog.DialogCode.Accepted and dialog.selected:
+            dialog.selected()
+
+    def _quick_add(self):
+        self.set_page("people")
+        self._record("add")
+
+    def _search_person(self, query):
+        self.set_page("people")
+        self.people.clear_filters()
+        self.people.term.setText(query)
+        self.people.term.setFocus()
 
     def set_page(self, key, animate=True):
         if key not in self.pages:
@@ -353,7 +342,6 @@ class Window(QMainWindow):
         self.stack.setCurrentWidget(target)
         self.nav[key].setChecked(True)
         self._color_navigation()
-        self.breadcrumb.setText(self.t("workspace") + " / " + self.t(key))
         if key == "analytics":
             self._plan_analysis()
         if changed and animate and self.isVisible():
@@ -380,7 +368,7 @@ class Window(QMainWindow):
 
     def _update_name(self):
         title = self.display_name or self.t("default_name")
-        self.brand.setText(title)
+        self.chrome.name.setText(title)
         self.setWindowTitle(title + " · " + self.t("product"))
         QApplication.instance().setApplicationDisplayName(title)
         self.options.name.setPlaceholderText(title)
@@ -441,20 +429,18 @@ class Window(QMainWindow):
         self.dot.setStyleSheet(f"color:{color}; font-size: 11px;")
         snapshot = self.view.snapshot if self.view else None
         source_path = snapshot.path if snapshot else self.source_path
-        self.source_file.setText(source_path.name if source_path else self.t("disconnected"))
+        self.source_file.setText(source_path.name if source_path else "")
         self.link_button.setText(self.t("change_source" if source_path else "open_source"))
-        hero = self.people.hero
-        hero.tag.setText(self.t(self.status))
-        hero.title.setText(source_path.stem if source_path else self.t("source_intro"))
+        self.dashboard.connection(snapshot is not None, self.account.controls_source)
+        hint = self.t("source_stage")
         if snapshot:
             when = self.last_read.strftime("%H:%M:%S") if self.last_read else ""
             if self.language == "fa":
                 from .locale import PERSIAN_DIGITS
                 when = when.translate(PERSIAN_DIGITS)
             sheet = snapshot.sheet.label
-            hero.subtitle.setText(sheet + "   ·   " + self.t("source_updated", time=when))
-        else:
-            hero.subtitle.setText(self.t("source_stage"))
+            hint = sheet + "   ·   " + self.t("source_updated", time=when)
+        self.people.set_source(source_path.stem if source_path else self.t("source_intro"), hint, self.t(self.status))
 
     def _draw_layout(self):
         cols = self.view.snapshot.columns if self.view else ()
@@ -1078,19 +1064,56 @@ class Window(QMainWindow):
         self.bus.submit(load, done)
 
     def choose_file(self):
-        if not self.account.controls_source:
-            return
-        selected, _ = QFileDialog.getOpenFileName(self, self.t("open_source"), str(self.source_path or ""), "Excel (*.xlsx)")
-        if selected:
-            self._load(Path(selected), manual=True)
+        if self.account.controls_source:
+            self._connection_wizard("open")
 
     def create_file(self):
-        if not (self.account.controls_source and self.account.writes_workbook):
+        if self.account.controls_source and self.account.writes_workbook:
+            self._connection_wizard("create")
+
+    def _connection_wizard(self, mode):
+        if self.desktop_tools.active("workbook"):
+            self.notify(self.t("desk_wizard_open"))
             return
-        destination, _ = QFileDialog.getSaveFileName(self, self.t("blank_workbook"), "Personnel.xlsx", "Excel (*.xlsx)")
-        if not destination:
+        folder = self.source_path.parent if self.source_path else QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.DocumentsLocation)
+        payload = json.dumps({
+            "language": self.language, "directory": str(folder), "mode": mode, "allow_create": self.account.writes_workbook,
+        }).encode("utf-8")
+
+        def finished(ok, reply):
+            if not self.account.controls_source or self.closing:
+                return
+            if not ok:
+                self._select_workbook_in_qt(mode)
+                return
+            try:
+                result = json.loads(reply)
+            except (ValueError, UnicodeError):
+                self._select_workbook_in_qt(mode)
+                return
+            if isinstance(result, dict) and isinstance(result.get("path"), str) and result["path"]:
+                self._apply_workbook_choice(result.get("mode"), Path(result["path"]))
+
+        self.desktop_tools.launch("workbook", payload, finished)
+
+    def _select_workbook_in_qt(self, mode):
+        if mode == "create" and self.account.writes_workbook:
+            selected, _ = QFileDialog.getSaveFileName(self, self.t("blank_workbook"), "Personnel.xlsx", "Excel (*.xlsx)")
+        else:
+            selected, _ = QFileDialog.getOpenFileName(self, self.t("open_source"), str(self.source_path or ""), "Excel (*.xlsx)")
+        if selected:
+            self._apply_workbook_choice(mode, Path(selected))
+
+    def _apply_workbook_choice(self, mode, path):
+        if not self.account.controls_source:
             return
-        path = self._extension(Path(destination), ".xlsx")
+        if mode == "open":
+            self._load(path, manual=True)
+            return
+        if mode != "create" or not self.account.writes_workbook:
+            return
+        path = self._extension(path, ".xlsx")
         if not self._destination_allowed(path):
             return
         log = details(field_changes(path.name, {}, {"excel_source": path.name}), location="scope_excel")
@@ -1343,8 +1366,7 @@ class Window(QMainWindow):
         self.notify(self.t("working_export"), False)
 
         def work():
-            records = filter_records(view.records, view.snapshot.columns, rules=rules, any_rule=any_match)
-            rows = tuple(tuple(item.values[index] for index in projection) for item in records)
+            rows = _report_rows(view, projection, rules, any_match)
             export(Report(title, tuple(column.title(language) for column in selected), rows, language, layout), path)
             return len(rows)
 
@@ -1358,6 +1380,45 @@ class Window(QMainWindow):
                            note=message("audit_written_rows", count=count))
 
         self.bus.submit(self.with_audit(work, "logged_export", view, log), done)
+
+    def preview_report(self):
+        if self.preview_busy or self.desktop_tools.active("report"):
+            self.notify(self.t("desk_preview_open"))
+            return
+        view = self.view
+        selected, projection = self.reports.projection()
+        if not view or not selected or not self.reports.complete_rules():
+            return
+        title = self.reports.title.text().strip() or self.t("report_default")
+        language = self.language
+        rules, any_match = self.reports.rule_values(), self.reports.combine.currentData()
+        self.preview_busy = True
+        self.reports.set_preview_busy(True)
+        self.notify(self.t("desk_preview_loading"), False)
+
+        def prepare():
+            return json.dumps({
+                "title": title, "language": language, "columns": [column.title(language) for column in selected],
+                "rows": _report_rows(view, projection, rules, any_match),
+            }, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+        def closed(ok, _):
+            self.reports.set_preview_busy(False)
+            if not ok:
+                self.notify(self.t("desk_preview_error"))
+
+        def prepared(payload, error):
+            self.preview_busy = False
+            if self.closing:
+                return
+            self._clear_notice()
+            if error:
+                self.reports.set_preview_busy(False)
+                self.notify(self._reason(error))
+            else:
+                self.desktop_tools.launch("report", payload, closed)
+
+        self.bus.submit(prepare, prepared)
 
     def export_meeting(self):
         view = self.view
@@ -1410,7 +1471,9 @@ class Window(QMainWindow):
             self.notify(self.t("busy_close"))
             event.ignore()
         else:
+            self.closing = True
             self.sync_timer.stop()
             self.reminder_timer.stop()
             self._finish_transition()
+            self.desktop_tools.close()
             event.accept()

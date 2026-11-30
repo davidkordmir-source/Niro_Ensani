@@ -6,6 +6,7 @@ from pathlib import Path
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QPalette
 
 ASSETS = Path(__file__).parent / "assets"
+DEFAULT_THEME = "desk_studio"
 FONT_NAMES = {
     "vazir": "Vazirmatn",
     "estedad": "Estedad",
@@ -65,6 +66,7 @@ class GraphicDesign:
     line_chart: bool = True
     glow: bool = False
     cover_art: bool = False
+    full_bleed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +95,20 @@ class Palette:
 
 
 THEMES = {
+    DEFAULT_THEME: Palette(
+        "#ecf2f9", "#ffffff", "#f4f7fb", "#d4dfed", "#172a45", "#536984", "#185d83", "#134968", "#e0eef6",
+        "#132641", "#234462", "#eef9ff", "#b8d0e8", "#081525", "#0b2939", "#d6e9f5",
+        "#94f1de", "#136759", "#934d3e",
+        graphic=GraphicDesign(
+            "niro-studio.png", (0, 250, 1536, 525), "#f4faff", "#8ae6db", "#19465f", "#185d83", "#136f75",
+            (
+                CountColors("#ffffff", "#ecf4fe", "#172e52", "#567fab"),
+                CountColors("#f0fbf8", "#dbf3ed", "#174b49", "#318675"),
+                CountColors("#fffbf7", "#f9eae4", "#674438", "#b17662"),
+            ),
+            ("#176b89", "#b96b58"), ("#24698b", "#2d8b7b", "#a97260", "#5887bb", "#8970a9", "#a68a54"), full_bleed=True,
+        ),
+    ),
     "violet": Palette("#f6f4fa", "#ffffff", "#faf8fc", "#e9e3f1", "#292039", "#675d77", "#6a46b6", "#553594", "#eee7fa",
                       "#201633", "#3b2b55", "#f8f3ff", "#c4b6d8", "#31204b", "#5e4294", "#e4d5fa", "#c8eedf", "#187454", "#aa4129"),
     "midnight": Palette("#171521", "#222032", "#29263a", "#37334a", "#f7f1ff", "#c5b9d3", "#714bbb", "#794fc9", "#3c2b59",
@@ -347,15 +363,25 @@ def style(p: Palette) -> str:
     QMainWindow, QDialog, QWidget#stage, QWidget#scrollContent {{ background: {p.page}; }}
     QScrollArea, QStackedWidget, QLabel {{ border: none; }}
     QWidget#page {{ background: {p.page}; }}
-    QFrame#sidebar {{ background: {p.sidebar}; }}
-    QFrame#sidebar QLabel {{ color: {p.sidebar_text}; }}
-    QFrame#sidebar QLabel#brandName {{ font-size: 26px; font-weight: 700; }}
-    QFrame#sidebar QLabel#sidebarMuted {{ color: {p.sidebar_muted}; }}
-    QFrame#sidebar QFrame#sourceBox {{ background: {p.sidebar_hover}; border-radius: 17px; }}
-    QFrame#sidebar QPushButton#sidebarAction {{ background: {p.sidebar}; border: 1px solid {p.sidebar_muted}; color: {p.sidebar_text}; padding: 7px 12px; }}
-    QFrame#sidebar QPushButton#sidebarAction:hover {{ background: {p.sidebar_hover}; }}
-    QFrame#sidebar QPushButton#nav {{ text-align: left; color: {p.sidebar_muted}; background: transparent; border: none; padding: 12px 14px; font-weight: 600; border-radius: 12px; }}
-    QFrame#sidebar QPushButton#nav:checked, QFrame#sidebar QPushButton#nav:hover {{ background: {p.sidebar_hover}; color: {p.sidebar_text}; }}
+    QFrame#workspaceChrome {{ background: {p.surface}; border-bottom: 1px solid {p.line}; }}
+    QFrame#deskTabBar {{ background: {p.raised}; border-top: 1px solid {p.line}; }}
+    QFrame#deskStatus {{ background: {p.surface}; border-top: 1px solid {p.line}; }}
+    QLabel#deskBrand {{ color: {p.text}; font-size: 21px; font-weight: 700; }}
+    QPushButton#deskTab {{ color: {p.muted}; background: transparent; border: 1px solid transparent;
+                           padding: 8px 9px; min-height: 20px; font-weight: 600; border-radius: 9px; }}
+    QPushButton#deskTab:hover {{ background: {p.surface}; color: {p.text}; }}
+    QPushButton#deskTab:checked {{ color: {p.accent}; background: {p.soft}; border-color: {p.line}; font-weight: 700; }}
+    QPushButton#deskTab:focus {{ border-color: {p.accent}; }}
+    QPushButton#deskSearch {{ background: {p.raised}; color: {p.muted}; }}
+    QPushButton#deskSource {{ background: {p.soft}; color: {p.text}; font-weight: 700; }}
+    QPushButton#deskSearch:hover, QPushButton#deskSource:hover {{ border-color: {p.accent}; color: {p.accent}; }}
+    QPushButton#deskSource:disabled {{ background: {p.raised}; color: {p.muted}; }}
+    QListWidget#commandResults::item {{ padding: 9px; border-radius: 7px; }}
+    QTabWidget::pane {{ background: {p.surface}; border: 1px solid {p.line}; border-radius: 11px; }}
+    QTabBar::tab {{ background: {p.raised}; color: {p.muted}; border: 1px solid {p.line};
+                    border-radius: 7px; margin: 3px; padding: 8px 15px; }}
+    QTabBar::tab:selected {{ background: {p.soft}; color: {p.text}; font-weight: 700; }}
+    QTabBar::tab:focus {{ border-color: {p.accent}; }}
     QLabel#pageTitle {{ color: {p.text}; font-size: 30px; font-weight: 700; }}
     QLabel#sectionTitle {{ color: {p.text}; font-size: 17px; font-weight: 700; }}
     QLabel#muted {{ color: {p.muted}; }}
@@ -410,16 +436,11 @@ def style(p: Palette) -> str:
     QToolButton#graphicChoice:checked {{ background: {p.soft}; border: 2px solid {p.accent}; }}
     QToolButton#graphicChoice:focus {{ border: 2px solid {p.accent}; }}
     """
-    if p.graphic is not None:
+    if p.graphic is not None and not p.graphic.full_bleed:
         design = p.graphic
         rules += f"""
         QMainWindow, QDialog, QWidget#stage, QWidget#scrollContent, QWidget#page {{
             background: {linear_fill(p.page, p.raised)};
-        }}
-        QFrame#sidebar {{ background: {linear_fill(p.sidebar, design.rail_end)}; }}
-        QFrame#sidebar QPushButton#nav:checked {{
-            background: {linear_fill(design.active_start, design.active_end)};
-            color: white; border: 1px solid {design.detail};
         }}
         QFrame#surface {{
             background: {linear_fill(p.surface, p.raised)}; border-radius: 18px;

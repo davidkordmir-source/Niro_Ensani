@@ -8,6 +8,21 @@ Python 3.13.11, Python Software Foundation License
 https://www.python.org/downloads/release/python-31311/
 https://github.com/python/cpython/tree/v3.13.11
 
+Tcl/Tk and the Tkinter connection wizard
+The Windows Tcl/Tk support files are from the verified Python Build Standalone
+CPython 3.13.11 bundle. Tcl/Tk and Python notices are included in app/tcl.
+https://github.com/astral-sh/python-build-standalone/releases/tag/20260113
+https://www.tcl-lang.org/software/tcltk/
+
+PyQt6 6.10.2 and the Niro Desk report preview
+PyQt6 is distributed under GPL version 3. The independent report viewer runs
+in its own process and receives a projected table through standard input.
+Its corresponding source and license ship under app/report_viewer and
+in the Source directory beside this installer.
+https://pypi.org/project/PyQt6/6.10.2/#files
+https://pypi.org/project/PyQt6-sip/13.10.3/#files
+https://download.qt.io/official_releases/qt/6.10/6.10.2/submodules/
+
 Qt 6.10.3, PySide6 Essentials and Shiboken 6.10.3, LGPL version 3
 Copyright The Qt Company Ltd. and contributors.
 Corresponding sources:
@@ -26,6 +41,9 @@ https://pypi.org/project/python-docx/
 https://pypi.org/project/python-pptx/
 https://pypi.org/project/Pillow/
 https://pypi.org/project/typing-extensions/
+https://pypi.org/project/arabic-reshaper/3.0.0/#files
+https://pypi.org/project/python-bidi/0.4.2/#files
+https://pypi.org/project/six/1.17.0/#files
 
 Vazirmatn, Estedad, IBM Plex Sans Arabic, Cairo, Changa, El Messiri,
 Alexandria, Noto Naskh Arabic, Noto Kufi Arabic, Lalezar and Markazi Text

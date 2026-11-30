@@ -18,7 +18,7 @@ from .record_fields import date_from_text
 from .state import View
 from .theme import linear_fill
 from .visuals import artwork_width, draw_banner
-from .widgets import CardGrid, ComboBox, ElidedLabel, button, card, escaped_tooltip, fill_options, icon, label, row_layout, section_header
+from .widgets import CardGrid, ComboBox, ElidedLabel, button, card, escaped_tooltip, fill_options, icon, label, row_layout
 from .workbook import Column, group_key as _key
 
 
@@ -207,31 +207,35 @@ def _smooth_line(points: list[QPointF]) -> QPainterPath:
 
 
 class _DashboardBanner(QWidget):
-    def __init__(self, title, lead, palette):
+    def __init__(self, title, lead, palette, button_):
         super().__init__()
         self.design_palette = palette
         self.content = QVBoxLayout(self)
         self.content.setSpacing(5)
         self.content.addStretch(1)
-        self.content.addWidget(label(title, "showcaseTitle", True))
-        self.content.addWidget(label(lead, "showcaseLead", True))
-        self.content.addSpacing(5)
+        self.title = label(title, "showcaseTitle", True)
+        self.lead = label(lead, "showcaseLead", True)
+        self.content.addWidget(self.title)
+        self.content.addWidget(self.lead)
+        self.content.addSpacing(7)
+        self.content.addWidget(button_, 0, Qt.AlignmentFlag.AlignLeading)
         self.content.addStretch(1)
-        self.setMinimumHeight(197)
+        self.setMinimumHeight(172)
+        self.set_design(palette)
 
     def set_design(self, palette):
         self.design_palette = palette
+        ink = palette.graphic.hero_ink if palette.graphic else "#ffffff"
+        self.title.setStyleSheet(f"color: {ink}; font-size: 34px; font-weight: 700;")
+        self.lead.setStyleSheet(f"color: {palette.hero_secondary};")
         self._inset()
         self.update()
 
-    def set_period_selector(self, selector):
-        self.content.insertWidget(self.content.count() - 1, selector, 0, Qt.AlignmentFlag.AlignLeading)
-
     def _inset(self):
         bounds = QRectF(self.rect())
-        artwork = round(artwork_width(bounds))
+        artwork = round(artwork_width(bounds)) if self.design_palette.graphic else 0
         rtl = self.layoutDirection() == Qt.LayoutDirection.RightToLeft
-        self.content.setContentsMargins(22 + (artwork if rtl else 0), 15, 22 + (0 if rtl else artwork), 15)
+        self.content.setContentsMargins(26 + (artwork if rtl else 0), 12, 26 + (0 if rtl else artwork), 12)
 
     def resizeEvent(self, event):
         self._inset()
@@ -802,6 +806,8 @@ class DashboardPage(QWidget):
     open_selection = Signal()
     choose_layout = Signal()
     meeting_requested = Signal()
+    open_source = Signal()
+    open_personnel = Signal()
 
     def __init__(self, language, palette):
         super().__init__()
@@ -820,21 +826,16 @@ class DashboardPage(QWidget):
         area.setObjectName("scrollContent")
         scroll.setWidget(area)
         body = self.body = QVBoxLayout(area)
-        body.setContentsMargins(27, 11, 27, 18)
-        body.setSpacing(14)
-
-        self.plain_header = QWidget()
-        header = self.heading_layout = row_layout(12)
-        header.setContentsMargins(0, 0, 0, 0)
-        self.plain_header.setLayout(header)
-        header.addWidget(section_header(self._t("title"), self._t("intro")), 1)
+        body.setContentsMargins(25, 16, 25, 17)
+        body.setSpacing(12)
+        self.connected = False
+        self.hero_action = button(translate(language, "open_source"), "primary")
+        self.hero_action.clicked.connect(lambda: self.open_personnel.emit() if self.connected else self.open_source.emit())
+        self.showcase = _DashboardBanner(self._t("title"), self._t("intro"), palette, self.hero_action)
+        body.addWidget(self.showcase)
         self.selector = ComboBox()
         self.selector.setAccessibleName(self._t("period"))
         fill_options(self.selector, ((days, self._t("days", count=self._n(days))) for days, _ in _PERIODS))
-        header.addWidget(self.selector)
-        body.addWidget(self.plain_header)
-        self.showcase = _DashboardBanner(self._t("title"), self._t("intro"), palette)
-        body.addWidget(self.showcase)
 
         self.metric_row = QWidget()
         metrics = row_layout(11)
@@ -882,7 +883,10 @@ class DashboardPage(QWidget):
 
         charts = row_layout(12)
         trend_frame, trend_body = card()
-        trend_body.addWidget(label(self._t("trend"), "sectionTitle", True))
+        trend_header = row_layout()
+        trend_header.addWidget(label(self._t("trend"), "sectionTitle", True), 1)
+        trend_header.addWidget(self.selector)
+        trend_body.addLayout(trend_header)
         trend_body.addWidget(label(self._t("trend_note"), "smallMuted", True))
         self.trend = _Trend(language, palette)
         trend_body.addWidget(self.trend, 1)
@@ -915,21 +919,11 @@ class DashboardPage(QWidget):
         self.selector.currentIndexChanged.connect(self._present_period)
         self.recolor(palette)
 
-    def resizeEvent(self, event):
-        self._place_metrics()
-        super().resizeEvent(event)
-
-    def _place_metrics(self):
-        design = self.palette.graphic
-        inside = design is not None and design.glow and self.width() >= 1040
-        in_banner = self.metric_row.parentWidget() is self.showcase
-        if inside and not in_banner:
-            self.body.removeWidget(self.metric_row)
-            self.showcase.content.insertWidget(self.showcase.content.count() - 1, self.metric_row)
-        elif in_banner and not inside:
-            self.showcase.content.removeWidget(self.metric_row)
-            self.body.insertWidget(self.body.indexOf(self.showcase) + 1, self.metric_row)
-        self.metric_row.show()
+    def connection(self, connected, can_connect):
+        self.connected = connected
+        self.hero_action.setText(translate(self.language, "people" if connected else "open_source"))
+        self.hero_action.setVisible(connected or can_connect)
+        self.hero_action.setIcon(icon("people" if connected else "excel", "#ffffff", 17))
 
     def set_summary(self, summary: DashboardSummary):
         self.summary = summary
@@ -1017,19 +1011,7 @@ class DashboardPage(QWidget):
 
     def recolor(self, palette):
         self.palette = palette
-        graphic = palette.graphic is not None
-        if graphic and self.selector.parentWidget() is not self.showcase:
-            self.heading_layout.removeWidget(self.selector)
-            self.showcase.set_period_selector(self.selector)
-        elif not graphic and self.selector.parentWidget() is not self.plain_header:
-            self.showcase.content.removeWidget(self.selector)
-            self.heading_layout.addWidget(self.selector)
-        self.plain_header.setVisible(not graphic)
-        self.showcase.setVisible(graphic)
-        self.selector.show()
-        self._place_metrics()
-        if graphic:
-            self.showcase.set_design(palette)
+        self.showcase.set_design(palette)
         for metric in self.metrics:
             metric.recolor(palette)
         self.trend.recolor(palette)
@@ -1037,7 +1019,7 @@ class DashboardPage(QWidget):
         for chart in self.chart_cards.values():
             chart.recolor(palette)
         self.chart_button.setIcon(icon("analytics", palette.accent, 17))
-        trend_colors = palette.graphic.trend if graphic else (palette.accent, palette.warning)
+        trend_colors = palette.graphic.trend if palette.graphic else (palette.accent, palette.warning)
         for key, color in zip(("hire", "exit"), trend_colors):
             self.trend_keys[key][0].setStyleSheet(f"background:{color}; border-radius:4px;")
         self.set_summary(self.summary)

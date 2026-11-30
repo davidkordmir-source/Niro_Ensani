@@ -18,7 +18,7 @@ from .access import Access
 from .access_ui import sign_in
 from .locale import translate
 from .state import Store, namespace
-from .theme import ASSETS, FONT_NAMES, THEMES, interface_font, load_fonts, style
+from .theme import ASSETS, DEFAULT_THEME, FONT_NAMES, THEMES, interface_font, load_fonts, style
 from .widgets import label
 from .window import Window
 
@@ -294,7 +294,7 @@ def main() -> int:
     language = settings.value("language", "fa", str)
     if language not in ("fa", "en"):
         language = "fa"
-    colors = THEMES.get(settings.value("theme", "violet", str), THEMES["violet"])
+    colors = THEMES.get(settings.value("theme", DEFAULT_THEME, str), THEMES[DEFAULT_THEME])
     app.setStyleSheet(style(colors))
     font_key = settings.value("font", "vazir", str)
     app.setFont(interface_font(font_key if font_key in FONT_NAMES else "vazir", system_font))

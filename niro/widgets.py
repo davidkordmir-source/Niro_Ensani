@@ -7,7 +7,7 @@ from html import escape
 from PySide6.QtCore import (
     QAbstractListModel, QAbstractTableModel, QModelIndex, QPointF, QRectF, QSize, QSignalBlocker, Qt, Signal,
 )
-from PySide6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QStackedWidget,
@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 from .filters import NO_VALUE, OPERATORS, Rule
 from .locale import number, translate
 from .theme import ASSETS
-from .visuals import artwork_width, brandmark, draw_banner
+from .visuals import brandmark
 from .workbook import normalize
 
 
@@ -265,80 +265,6 @@ def icon(name: str, color: str, size: int = 20) -> QIcon:
     return QIcon(pix)
 
 
-class Hero(QWidget):
-    def __init__(self, palette):
-        super().__init__()
-        self.palette = palette
-        self.setMinimumHeight(134)
-        stack = self.stack = QVBoxLayout(self)
-        stack.setSpacing(2)
-        self.tag = label("", "heroTag")
-        self.title = ElidedLabel("heroTitle")
-        self.subtitle = ElidedLabel("heroMeta")
-        stack.addStretch()
-        stack.addWidget(self.tag)
-        stack.addWidget(self.title)
-        stack.addWidget(self.subtitle)
-        stack.addStretch()
-        self._inset()
-
-    def recolor(self, palette):
-        self.palette = palette
-        self._inset()
-        self.update()
-
-    def _inset(self):
-        space = round(artwork_width(QRectF(self.rect()))) if self.palette.graphic else 0
-        rtl = self.layoutDirection() == Qt.LayoutDirection.RightToLeft
-        self.stack.setContentsMargins(24 + (space if rtl else 0), 13, 24 + (0 if rtl else space), 13)
-
-    def resizeEvent(self, event):
-        self._inset()
-        super().resizeEvent(event)
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        bounds = QRectF(self.rect()).adjusted(0, 0, -1, -1)
-        rtl = self.layoutDirection() == Qt.LayoutDirection.RightToLeft
-        if self.palette.graphic:
-            draw_banner(painter, bounds, self.palette, rtl)
-            return
-        clip = QPainterPath()
-        clip.addRoundedRect(bounds, 17, 17)
-        painter.setClipPath(clip)
-        tone = QLinearGradient(bounds.topRight() if rtl else bounds.topLeft(), bounds.bottomLeft() if rtl else bounds.bottomRight())
-        tone.setColorAt(0, QColor(self.palette.hero_start))
-        tone.setColorAt(1, QColor(self.palette.hero_end))
-        painter.fillRect(bounds, tone)
-        painter.save()
-        painter.translate(0 if rtl else self.width(), 0)
-        if not rtl:
-            painter.scale(-1, 1)
-        painter.setPen(Qt.PenStyle.NoPen)
-        fill = QColor(self.palette.mint)
-        fill.setAlpha(23)
-        painter.setBrush(fill)
-        painter.drawEllipse(QRectF(-114, -71, 307, 227))
-        fill.setAlpha(29)
-        painter.setBrush(fill)
-        painter.drawEllipse(QRectF(-74, 63, 218, 144))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        for i in range(11):
-            line_color = QColor(self.palette.hero_secondary)
-            line_color.setAlpha(58 - i * 3)
-            painter.setPen(QPen(line_color, 1.1))
-            path = QPainterPath(QPointF(-20, 24 + i * 8))
-            path.cubicTo(58, -42 + i * 12, 106, 105 + i * 8, 190, 61 + i * 7)
-            path.cubicTo(213, 47 + i * 7, 228, 18 + i * 8, 257, 28 + i * 8)
-            painter.drawPath(path)
-        painter.setPen(Qt.PenStyle.NoPen)
-        for x, y, r in ((36, 33, 2.4), (109, 25, 1.6), (167, 104, 2), (211, 40, 1.4), (70, 92, 1.4)):
-            painter.setBrush(QColor(self.palette.mint))
-            painter.drawEllipse(QPointF(x, y), r, r)
-        painter.restore()
-
-
 class Metric(QFrame):
     def __init__(self, title: str, name: str, language: str):
         super().__init__()
@@ -572,6 +498,8 @@ class RuleEditor(QFrame):
         self.columns.setMinimumWidth(105)
         self.operators = ComboBox()
         self.operators.setAccessibleName(t("rules"))
+        self.operators.setSizeAdjustPolicy(ComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.operators.setMinimumContentsLength(10)
         self.distinct_values = distinct_values if distinct_values is not None else {}
         self.value = DistinctValuesCombo(t("rule_value"))
         self.value.setMinimumWidth(90)
@@ -581,13 +509,20 @@ class RuleEditor(QFrame):
         self.remove.setFixedWidth(36)
         self.remove.setToolTip(t("remove_rule"))
         self.remove.setAccessibleName(t("remove_rule"))
-        line = QHBoxLayout(self)
-        line.setContentsMargins(7, 5, 7, 5)
-        line.addWidget(self.columns, 2)
-        line.addWidget(self.operators, 2)
+        self.columns.setSizeAdjustPolicy(ComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.columns.setMinimumContentsLength(10)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(7, 7, 7, 7)
+        layout.setSpacing(5)
+        row = row_layout(5)
+        row.addWidget(self.columns, 1)
+        row.addWidget(self.operators, 1)
+        row.addWidget(self.remove)
+        layout.addLayout(row)
+        line = row_layout(5)
         line.addWidget(self.value, 2)
         line.addWidget(self.upper, 1)
-        line.addWidget(self.remove)
+        layout.addLayout(line)
         self.set_columns(columns, language, rule.key if rule else None)
         fill_options(self.operators, ((op, t(op)) for op in OPERATORS), rule.operator if rule else "equals")
         self._operator()

@@ -48,8 +48,6 @@ def artwork_width(bounds: QRectF) -> float:
 
 def draw_banner(painter: QPainter, bounds: QRectF, palette: Palette, rtl: bool, radius: float = 17) -> None:
     design = palette.graphic
-    if design is None:
-        return
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
@@ -62,6 +60,31 @@ def draw_banner(painter: QPainter, bounds: QRectF, palette: Palette, rtl: bool, 
     main.setColorAt(0, QColor(palette.hero_start))
     main.setColorAt(1, QColor(palette.hero_end))
     painter.fillRect(bounds, main)
+    if design is None:
+        painter.restore()
+        return
+
+    art = illustration(design.artwork)
+    if design.full_bleed and not art.isNull():
+        crop = QRectF(*design.crop)
+        scale = max(bounds.width() / crop.width(), bounds.height() / crop.height())
+        visible = QRectF(0, 0, bounds.width() / scale, bounds.height() / scale)
+        visible.moveCenter(crop.center())
+        painter.save()
+        if not rtl:
+            painter.translate(bounds.left() + bounds.right(), 0)
+            painter.scale(-1, 1)
+        painter.drawImage(bounds, art, visible)
+        painter.restore()
+        edge = bounds.topRight() if rtl else bounds.topLeft()
+        opposite = bounds.topLeft() if rtl else bounds.topRight()
+        scrim = QLinearGradient(edge, opposite)
+        scrim.setColorAt(0, _tint(palette.hero_start, 230))
+        scrim.setColorAt(0.5, _tint(palette.hero_start, 125))
+        scrim.setColorAt(0.83, _tint(palette.hero_start, 0))
+        painter.fillRect(bounds, scrim)
+        painter.restore()
+        return
 
     width = artwork_width(bounds)
     art_side = QRectF(bounds.left() if rtl else bounds.right() - width, bounds.top(), width, bounds.height())
@@ -84,7 +107,6 @@ def draw_banner(painter: QPainter, bounds: QRectF, palette: Palette, rtl: bool, 
         painter.drawPath(curve)
     painter.restore()
 
-    art = illustration(design.artwork)
     if not art.isNull() and width > 0 and design.cover_art:
         density = painter.device().devicePixelRatioF()
         tile = _cover_image(design.artwork, design.crop, max(1, round(width * density)),
