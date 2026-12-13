@@ -162,6 +162,9 @@ class Window(QMainWindow):
         self.reminder_timer.setSingleShot(True)
         self.reminder_timer.setInterval(260)
         self.reminder_timer.timeout.connect(self._refresh_reminders)
+        self.daily_check = QTimer(self)
+        self.daily_check.timeout.connect(self.schedule_reminders)
+        self.daily_check.start(3600000)
         self.setWindowIcon(QIcon(str(ASSETS / "niro.png")))
         self.resize(1320, 850)
         self.setMinimumSize(870, 663)
@@ -510,6 +513,8 @@ class Window(QMainWindow):
         self.reports.set_distinct_values(self.catalog)
         current, _ = self._layouts(self.view)
         self.dashboard.set_card_layout(current.get("order", ()), current.get("wide", ()))
+        if self.view:
+            self.dashboard.size_settings = self.settings, self._dashboard_key(self.view) + "/height/"
         self.dashboard.set_summary(self.summary)
         self._show_chart_selection()
         self.people.extra_filters.setVisible(bool(self.directory_rules))
@@ -801,9 +806,10 @@ class Window(QMainWindow):
         scope, today = namespace(view.snapshot), QDate.currentDate()
 
         def scan():
-            return len(reminders(view, roster(view), self.office_store.entries(scope, "profile"), today, lead, dates, required))
+            return reminders(view, roster(view), self.office_store.entries(scope, "profile"), today, lead, dates, required)
 
-        def ready(count, error):
+        def ready(items, error):
+            count = len(items or ())
             self.reminder_busy = False
             if self.view is not view:
                 self.schedule_reminders()
@@ -812,9 +818,24 @@ class Window(QMainWindow):
                 self.office_page.set_reminders(count)
                 key = "office/notified/" + scope + self._session_suffix()
                 date = today.toString("yyyy-MM-dd")
-                if count and self.settings.value(key, "", str) != date:
+                upcoming = [item for item in items if item.due and item.due >= date]
+                date += sha256(repr([(x.person.ref, x.title, x.due) for x in upcoming]).encode()).hexdigest()
+                if count and self.account.sees_sensitive and self.settings.value(key, "", str) != date:
                     self.settings.setValue(key, date)
-                    self.notify(self.t("next_deadlines", number=self.n(count)))
+                    text = self.t("next_deadlines", number=self.n(count))
+                    self.notify(text)
+                    if upcoming:
+                        lines = []
+                        for item in upcoming[:5]:
+                            days = today.daysTo(QDate.fromString(item.due, "yyyy-MM-dd"))
+                            unit = "روز تا سررسید" if self.language == "fa" else "days left"
+                            lines.append(f"{item.person.name} • {item.title} • {self.n(days)} {unit}")
+                        alert = QMessageBox(self)
+                        alert.setTextFormat(Qt.TextFormat.PlainText)
+                        alert.setWindowTitle(text)
+                        alert.setText("\n".join(lines))
+                        alert.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+                        alert.show()
 
         self.bus.submit(scan, ready)
 

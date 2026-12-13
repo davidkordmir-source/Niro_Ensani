@@ -14,7 +14,7 @@ from .state import _protect
 from .workbook import WorkbookError, normalize
 
 
-EVENT_TYPES = ("transfer", "promotion", "training", "contract", "document", "note")
+EVENT_TYPES = ("transfer", "promotion", "training", "contract", "document", "note", "loan", "housing", "project", "stay", "family", "score")
 _ENTRY_FIELDS = {
     "profile": {
         "title": "field_title", "type": "field_kind", "notes": "field_note", "due": "expiry", "file": "attachment",
@@ -124,9 +124,15 @@ class OfficeStore:
 
     def entries(self, scope, kind, people=None, start="", end="9999-12-31"):
         with self.store._connection() as db:
-            cursor = db.execute("""SELECT subject, entry_key, day, data FROM office
-                WHERE scope=? AND kind=? AND day BETWEEN ? AND ? ORDER BY day DESC, entry_key DESC""",
-                                (scope, kind, start, end))
+            query = """SELECT subject, entry_key, day, data FROM office
+                WHERE scope=? AND kind=? AND day BETWEEN ? AND ?"""
+            args = [scope, kind, start, end]
+            if people is not None and len(people) <= 500:
+                if not people:
+                    return ()
+                query += " AND subject IN (" + ",".join("?" for _ in people) + ")"
+                args.extend(people)
+            cursor = db.execute(query + " ORDER BY day DESC, entry_key DESC", args)
             return tuple(Entry(kind, subject, day, json.loads(_protect(data, decrypt=True)), key)
                          for subject, key, day, data in cursor if people is None or subject in people)
 

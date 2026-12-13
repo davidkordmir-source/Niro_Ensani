@@ -1,5 +1,12 @@
 """Native dialogs for personnel dossiers, reminders and workbook maintenance."""
 
+from collections import Counter
+from decimal import Decimal, InvalidOperation
+from PySide6.QtCore import QBuffer, QIODevice
+from PySide6.QtGui import QImageReader, QPixmap
+from PySide6.QtWidgets import QHBoxLayout, QInputDialog
+from .personnel import portraits, consolidate, read_tables, workbook_bytes
+from .workbook import normalize, ID_LABELS
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -248,9 +255,42 @@ class DossierDialog(OfficeDialog):
         self.person = ComboBox()
         fill_options(self.person, ((item.ref, self.staff_label(item)) for item in self.people), selected)
         self.person.setSizeAdjustPolicy(ComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        form_field(self.content, self.t("pick_person"), self.person)
+        self.resize(1060, 740)
+        header = QHBoxLayout()
+        header.setDirection(QHBoxLayout.Direction.LeftToRight)
+        self.photo = label("عکس", "muted")
+        self.photo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.photo.setFixedSize(104, 120)
+        header.addWidget(self.photo)
+        controls = QVBoxLayout()
+        header.addLayout(controls, 1)
+        self.content.addLayout(header)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("جست‌وجوی نام یا کد پرسنلی")
+        self.search.returnPressed.connect(self.search_people)
+        self.search.setClearButtonEnabled(True)
+        find = button("جست‌وجو")
+        find.clicked.connect(self.search_people)
+        batch = button("پوشه عکس‌ها")
+        batch.clicked.connect(lambda: self.import_photos())
+        individual = button("عکس فرد")
+        individual.clicked.connect(lambda: self.import_photos(True))
+        for control in (batch, individual):
+            control.setEnabled(self.account.edits)
+        actions(controls, self.search, find, batch, individual)
+        form_field(controls, self.t("pick_person"), self.person)
+        self.history = ()
+        self.summary = label("", "chip", True)
+        self.content.addWidget(self.summary)
+        self.category = ComboBox()
+        fill_options(self.category, [("", "همه سوابق")] + [(k, self.t("event_" + k)) for k in EVENT_TYPES])
+        self.category.currentIndexChanged.connect(self.filter_entries)
+        family = button("خانواده شهدا")
+        family.clicked.connect(lambda: self.category.setCurrentIndex(self.category.findData("family")))
+        actions(self.content, self.category, family)
         self.fields = RowsTable(map(self.t, ("value_name", "data_value")))
-        self.timeline = RowsTable(map(self.t, ("form_date", "field_kind", "field_title", "expiry", "attachment", "field_note")))
+        self.timeline = RowsTable([*map(self.t, ("form_date", "field_kind", "field_title", "expiry", "attachment")),
+                                   "مبلغ / مقدار × ضریب", "محل / تماس / وضعیت", self.t("field_note")])
         tabs = QTabWidget()
         tabs.addTab(self.timeline, self.t("timeline"))
         tabs.addTab(self.fields, self.t("contact_sheet"))
@@ -260,6 +300,8 @@ class DossierDialog(OfficeDialog):
         self.delete_entry = button(self.t("delete"), "danger")
         self.copy_attachment = button(self.t("save_attachment"))
         actions(self.content, self.add_entry, self.edit_entry, self.delete_entry, self.copy_attachment)
+        for control in self.findChildren(type(find)):
+            control.setAutoDefault(False)
         self.person.currentIndexChanged.connect(self.refresh)
         self.timeline.selectionModel().selectionChanged.connect(self.selection)
         self.add_entry.clicked.connect(lambda: self.edit(None))
@@ -281,7 +323,10 @@ class DossierDialog(OfficeDialog):
     def refresh(self):
         person = self.selected()
         self.entries = ()
-        self.timeline.replace(())
+        self.photo.clear()
+        self.history = ()
+        self.message("")
+        self.filter_entries()
         values = zip(self.view.snapshot.columns, person.values) if person else ()
         self.fields.replace((col.title(self.language), value) for col, value in values if value)
         self.add_entry.setEnabled(bool(person and person.tokens and self.account.edits))
@@ -289,13 +334,88 @@ class DossierDialog(OfficeDialog):
         if person and not person.tokens:
             self.problem("unmatched_staff")
         elif person:
-            self.run(lambda: self.office.entries(self.scope, "profile", set(person.tokens)), self.show_entries)
+            def load():
+                photos = self.office.entries(self.scope, "photo", set(person.tokens))
+                image = self.office.attachment(self.scope, photos[0]) if len(photos) == 1 else None
+                return self.office.entries(self.scope, "profile", set(person.tokens)), image
 
-    def show_entries(self, entries):
-        self.entries = entries
-        self.timeline.replace((self.day_label(entry.day), self.t("event_" + entry.data["type"]), entry.data["title"],
-                               self.day_label(entry.data.get("due", "")), entry.data.get("file", ""), entry.data.get("notes", ""))
-                              for entry in entries)
+            self.run(load, self.show_entries)
+
+    def show_entries(self, result):
+        self.history, image = result
+        if image:
+            pix = QPixmap()
+            if pix.loadFromData(image):
+                self.photo.setPixmap(pix.scaled(self.photo.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                                                Qt.TransformationMode.SmoothTransformation))
+        self.filter_entries()
+
+    def search_people(self):
+        query = normalize(self.search.text())
+        matches = [(p.ref, self.staff_label(p)) for p in self.people
+                   if query in normalize(self.staff_label(p))]
+        fill_options(self.person, matches)
+        self.refresh()
+
+    def import_photos(self, single=False):
+        if not self.current() or not self.account.edits:
+            return
+        if single:
+            path, _ = QFileDialog.getOpenFileName(self, "عکس فرد", "", "*.jpg *.jpeg *.png *.webp")
+            if not path or not self.selected() or not self.selected().tokens:
+                return
+            matches, skipped = [(self.selected(), Path(path))], []
+        else:
+            folder = QFileDialog.getExistingDirectory(self, "پوشه عکس‌ها")
+            if not folder:
+                return
+            matches, skipped = portraits(self.people, folder)
+            if not confirm(self, "تطبیق عکس‌ها",
+                           f"{len(matches)} عکس یکتا ثبت یا جایگزین شود؟\n"
+                           f"بدون تطبیق یا تکراری: {len(skipped)}\n" + "\n".join(skipped[:8])):
+                return
+        today = iso_day(QDate.currentDate())
+
+        def save():
+            saved = 0
+            for person, path in matches:
+                reader = QImageReader(str(path))
+                reader.setAutoTransform(True)
+                image = reader.read()
+                if image.isNull():
+                    skipped.append(path.name)
+                    continue
+                buffer = QBuffer()
+                buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+                if not image.scaled(320, 420, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation).save(buffer, "PNG"):
+                    skipped.append(path.name)
+                    continue
+                item = Entry("photo", person.tokens[0], today, {"file": path.name}, "portrait")
+                self.office.save(self.scope, (item,), self.actor, "dossier_saved",
+                                 attachment=bytes(buffer.data()), subjects={item.subject: self.staff_label(person)})
+                saved += 1
+            return saved
+
+        def done(saved):
+            QMessageBox.information(self, "عکس‌ها", f"ثبت شد: {saved}    رد شد: {len(skipped)}")
+            self.refresh()
+
+        self.run(save, done)
+
+    def filter_entries(self):
+        kind = self.category.currentData()
+        self.entries = tuple(e for e in self.history if not kind or e.data["type"] == kind)
+        visits = Counter(self.day_label(e.day)[:4] for e in self.history if e.data["type"] == "stay")
+        loans = sum(int(e.data["amount"]) for e in self.history if e.data["type"] == "loan")
+        score = sum(Decimal(e.data["amount"]) * Decimal(e.data["factor"])
+                    for e in self.history if e.data["type"] == "score")
+        years = "، ".join(f"{year} ({count})" for year, count in visits.items())
+        self.summary.setText(f"وام دریافتی (ریال): {loans:,}   •   امتیاز: {score:f}   •   دفعات رفاهی به تفکیک سال: {years or '۰'}")
+        self.timeline.replace((self.day_label(e.day), self.t("event_" + e.data["type"]), e.data["title"],
+                               self.day_label(e.data.get("due", "")), e.data.get("file", ""),
+                               " × ".join(filter(None, (e.data.get("amount"), e.data.get("factor")))),
+                               e.data.get("place", ""), e.data.get("notes", "")) for e in self.entries)
+        self.selection()
 
     def edit(self, old):
         person = self.selected()
@@ -305,10 +425,30 @@ class DossierDialog(OfficeDialog):
         box, layout = popup(self, self.t("dossiers"), 530, 550)
         title = form_field(layout, self.t("field_title"), QLineEdit(old_values.get("title", "")))
         kind = ComboBox()
-        fill_options(kind, ((key, self.t("event_" + key)) for key in EVENT_TYPES), old_values.get("type"))
+        fill_options(kind, ((key, self.t("event_" + key)) for key in EVENT_TYPES), old_values.get("type", self.category.currentData()))
         form_field(layout, self.t("field_kind"), kind)
         day = form_field(layout, self.t("form_date"), DateField(old.day if old else iso_day(QDate.currentDate()), self.language))
         due = form_field(layout, self.t("expiry"), DateField(old_values.get("due", ""), self.language))
+        place = QLineEdit(old_values.get("place", ""))
+        amount = QLineEdit(old_values.get("amount", ""))
+        factor = QLineEdit(old_values.get("factor", "1") or "1")
+        amount.setPlaceholderText("مبلغ وام به ریال / مقدار شاخص")
+        factor.setPlaceholderText("ضریب مثبت یا منفی")
+        actions(layout, place, amount, factor)
+
+        def adapt():
+            key = kind.currentData()
+            hint = {"stay": "شهر و هتل", "family": "نسبت و تماس", "housing": "شخصی / سازمانی / ندارد",
+                    "project": "نام پروژه و وضعیت"}.get(key)
+            place.setPlaceholderText(hint or "")
+            place.setVisible(bool(hint))
+            amount.setVisible(key in ("score", "loan"))
+            factor.setVisible(key == "score")
+            title.setPlaceholderText({"score": "شاخص مانند ساعت اضافه‌کار یا مأموریت",
+                                      "family": "نام عضو خانواده"}.get(key, ""))
+
+        kind.currentIndexChanged.connect(adapt)
+        adapt()
         notes = QPlainTextEdit(old_values.get("notes", ""))
         layout.addWidget(label(self.t("field_note"), "smallMuted"))
         layout.addWidget(notes, 1)
@@ -341,6 +481,23 @@ class DossierDialog(OfficeDialog):
                 return
             data = {"title": name, "type": kind.currentData(), "notes": notes.toPlainText(),
                     "due": iso_day(deadline) if deadline.isValid() else "", "file": attachment.text()}
+            if data["type"] in ("score", "loan"):
+                try:
+                    for key, control in [("amount", amount), ("factor", factor)]:
+                        if key == "factor" and data["type"] == "loan":
+                            continue
+                        value = normalize(control.text()).replace("٫", ".")
+                        if len(value) > 18 or not value.lstrip("-").replace(".", "", 1).isdigit():
+                            raise ValueError
+                        num = Decimal(value)
+                        if data["type"] == "loan" and (num < 0 or num != int(num)):
+                            raise ValueError
+                        data[key] = str(int(num)) if data["type"] == "loan" else str(num)
+                except (ValueError, InvalidOperation):
+                    notice.setText("مبلغ صحیح و غیرمنفی یا مقدار و ضریب عددی وارد کنید")
+                    return
+            if data["type"] in ("family", "stay", "housing", "project"):
+                data["place"] = place.text().strip()
             request = Entry("profile", old.subject, iso_day(start), data, old.key) if old else Entry(
                 "profile", person.tokens[0], iso_day(start), data)
             box.accept()
@@ -385,7 +542,7 @@ def reminder_settings(window, view):
     name = "office/reminders/" + namespace(view.snapshot) + window._session_suffix()
     try:
         values = json.loads(window.settings.value(name, "{}", str))
-        lead = min(3660, max(0, int(values.get("lead", 30))))
+        lead = min(3660, max(0, int(values.get("lead", 60))))
         dates = set(values.get("dates", [col.key for col in columns if deadline_column(col)]))
         fields = set(values.get("required", [col.key for col in columns if col.identity and "ملی" not in col.label and "national" not in col.key]))
     except (ValueError, AttributeError, TypeError):
@@ -459,12 +616,80 @@ class QualityDialog(OfficeDialog):
         self.content.addWidget(self.table, 1)
         preview = button(self.t("batch_edit"))
         backup = button(self.t("dated_backups"))
-        actions(self.content, preview, backup)
+        merge = button("ادغام چند اکسل")
+        merge.setEnabled(self.account.controls_source and self.account.exports)
+        merge.clicked.connect(self.merge_books)
+        actions(self.content, preview, backup, merge)
         preview.setEnabled(self.account.writes_workbook)
         backup.setEnabled(self.account.controls_source and self.account.exports)
         preview.clicked.connect(self.batch)
         backup.clicked.connect(self.backups)
         QTimer.singleShot(0, self.refresh)
+
+    def merge_books(self):
+        if not (self.account.controls_source and self.account.exports and self.current()):
+            return
+        paths, _ = QFileDialog.getOpenFileNames(self, "انتخاب حداقل دو بانک • شیت پیش‌فرض هر فایل", "", "*.xlsx *.xlsm")
+        if len(paths) >= 2:
+            self.run(lambda: read_tables(paths), self.review_books)
+
+    def review_books(self, result):
+        headers, records = result
+        ids = [title for key, title in headers.items() if key in ID_LABELS]
+        if not ids:
+            self.message("ستون کد ملی یا کد پرسنلی پیدا نشد. ادغام با نام مجاز نیست.")
+            return
+        key, ok = QInputDialog.getItem(self, "ادغام بانک‌ها",
+                                       "شناسه مشترک • ردیف‌های بدون شناسه جدا می‌مانند", ids, 0, False)
+        if not ok:
+            return
+
+        def decide(code, previous, base, source, row):
+            box, layout = popup(self, f"شناسه تکراری • {code}")
+            layout.addWidget(label(f"قبلی: {previous}\nجدید: {source}", "muted", True))
+            table = RowsTable(["ستون", "قبلی", "جدید"])
+            table.replace((title, base.get(k, ""), row.get(k, "")) for k, title in headers.items()
+                          if base.get(k) or row.get(k))
+            layout.addWidget(table)
+            options = ComboBox()
+            fill_options(options, [("both", "نگهداری هر دو"), ("skip", "حذف جدید از خروجی"),
+                                   ("replace", "جایگزینی کامل قبلی"), ("merge", "فقط تکمیل خانه‌های خالی قبلی")])
+            layout.addWidget(options)
+            apply = button("ادامه", "primary")
+            cancel = button("لغو ادغام")
+            actions(layout, apply, cancel)
+            apply.clicked.connect(box.accept)
+            cancel.clicked.connect(box.reject)
+            if box.exec():
+                return options.currentData()
+
+        merged = consolidate(records, normalize(key), decide)
+        if not merged or not self.current():
+            return
+        missing = sum(not row.get(normalize(key), "").strip() for _, row in merged)
+        if not confirm(self, "ذخیره بانک جدید",
+                       f"{len(merged)} ردیف • بدون شناسه: {missing}\n"
+                       "فقط مقادیر اکسل ذخیره می‌شوند. فرمول‌ها، تغییرات محلی و سوابق پرونده منتقل نمی‌شوند."):
+            return
+        filename, _ = QFileDialog.getSaveFileName(self, "بانک جدید", "merged.xlsx", "*.xlsx")
+        if not filename:
+            return
+        path = Path(filename).with_suffix(".xlsx")
+        if path.exists() or not self.window._destination_allowed(path):
+            self.message("نام فایل تازه‌ای انتخاب کنید")
+            return
+
+        def save():
+            data = workbook_bytes(headers, merged)
+            with path.open("xb") as output:
+                output.write(data)
+
+        def done(_):
+            if confirm(self, "ذخیره شد", "بانک جدید باز شود؟"):
+                self.accept()
+                self.window._apply_workbook_choice("open", path)
+
+        self.run(self.window.with_audit(save, "attachment_saved", self.view, path.name), done)
 
     def refresh(self):
         self.run(lambda: workbook_issues(self.view), self.show_issues)

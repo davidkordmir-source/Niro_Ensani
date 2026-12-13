@@ -537,7 +537,7 @@ class _Donut(_AnimatedChart):
     def _bounds(self):
         styled = self.palette.graphic is not None
         stroke = 23 if styled else 14
-        extent = min(141 if styled else 110, max(1, self.width() - stroke - 14))
+        extent = min(self.height() - 32, max(1, self.width() - stroke - 14))
         return QRectF((self.width() - extent) / 2, (self.height() - extent) / 2, extent, extent), stroke
 
     def mouseReleaseEvent(self, event):
@@ -665,6 +665,12 @@ class _DistributionCard(QWidget):
         self.details.clicked.connect(self._show_values)
         self.details.hide()
         heading.addWidget(self.title, 1)
+        if not employment:
+            for delta, caption in ((-40, "−"), (40, "+")):
+                resize = button(caption)
+                resize.setFixedWidth(36)
+                resize.clicked.connect(lambda checked=False, step=delta: self.adjust_height(step))
+                heading.addWidget(resize)
         heading.addWidget(self.details)
         body.addLayout(heading)
         self.hint = label("", "smallMuted", True)
@@ -684,6 +690,16 @@ class _DistributionCard(QWidget):
         self.composition.hide()
         body.addWidget(self.composition, 1)
         self.recolor(palette)
+
+    def adjust_height(self, delta):
+        if not hasattr(self, "size_key"):
+            return
+        settings, key = self.size_key
+        height = min(600, max(240, settings.value(key, 320, int) + delta))
+        if delta:
+            settings.setValue(key, height)
+        self.setMinimumHeight(height)
+        self.donut.setFixedHeight(height - 155)
 
     def enable_selection(self, selected=None):
         if not self.interactive or selected != self.active:
@@ -966,6 +982,10 @@ class DashboardPage(QWidget):
                 panel = self.chart_cards[column.key] = _DistributionCard(self.language, self.palette, title)
                 panel.setParent(self.chart_grid)
                 panel.picked.connect(lambda value, key=column.key: self.category_selected.emit(key, value))
+            if hasattr(self, "size_settings"):
+                settings, prefix = self.size_settings
+                panel.size_key = settings, prefix + column.key.encode().hex()
+                panel.adjust_height(0)
             panel.present(counts, total, self._t("empty"), title=title)
             panel.enable_selection(self.selected_values.get(column.key))
             ordered.append(panel)
