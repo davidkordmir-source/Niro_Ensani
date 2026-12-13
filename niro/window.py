@@ -27,6 +27,8 @@ from .dashboard import DashboardPage, summarize
 from .dashboard_tools import LayoutDialog, PhraseDialog, ResultsDialog, export_pack, meeting_settings, pack_charts, prepare_pack
 from .desktop_chrome import CommandDialog, WorkspaceChrome
 from .desktop_tools import DesktopTools
+from .family import FamilyStore
+from .family_ui import FamilyPage
 from .filters import Rule, filter_records
 from .insights import evaluate, load_dataset, prepare_profile, save_attendance, tr as insight_text
 from .insights_page import AnalyticsPage, SourceDialog
@@ -97,6 +99,7 @@ class Window(QMainWindow):
         self.access = access if access else Access(store)
         self.account = account if account else Account()
         self.office_store = OfficeStore(store)
+        self.family_store = FamilyStore(store)
         self.settings = settings
         self.system_font = system_font
         self.language = settings.value("language", "fa", str)
@@ -196,8 +199,8 @@ class Window(QMainWindow):
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
         page_keys = (
-            key for key in ("dashboard", "people", "analytics", "office", "attendance", "reports", "settings")
-            if self.account.sees_sensitive or key not in ("analytics", "attendance")
+            key for key in ("dashboard", "people", "martyrs", "analytics", "office", "attendance", "reports", "settings")
+            if self.account.sees_sensitive or key not in ("martyrs", "analytics", "attendance")
         )
         self.chrome = WorkspaceChrome(self.language, page_keys)
         self.chrome.page_requested.connect(self.set_page)
@@ -228,6 +231,11 @@ class Window(QMainWindow):
             else:
                 page.setParent(self.stack)
                 page.hide()
+        self.family_page = None
+        if "martyrs" in self.nav:
+            self.family_page = FamilyPage(self)
+            self.pages["martyrs"] = self.family_page
+            self.stack.addWidget(self.family_page)
         body.addWidget(self.stack, 1)
         status = QFrame()
         status.setObjectName("deskStatus")
@@ -313,7 +321,8 @@ class Window(QMainWindow):
         super().resizeEvent(event)
 
     def open_commands(self):
-        commands = [(self.t(key), "briefcase" if key == "office" else key, lambda page=key: self.set_page(page))
+        page_icons = {"office": "briefcase", "martyrs": "people"}
+        commands = [(self.t(key), page_icons.get(key, key), lambda page=key: self.set_page(page))
                     for key in self.nav]
         if self.account.controls_source:
             commands.append((self.link_button.text(), "excel", self.choose_file))
@@ -347,6 +356,8 @@ class Window(QMainWindow):
         self._color_navigation()
         if key == "analytics":
             self._plan_analysis()
+        if key == "martyrs":
+            target.reload()
         if changed and animate and self.isVisible():
             effect = QGraphicsOpacityEffect(target)
             effect.setOpacity(0.78)

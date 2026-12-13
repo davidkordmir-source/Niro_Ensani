@@ -283,11 +283,9 @@ class DossierDialog(OfficeDialog):
         self.summary = label("", "chip", True)
         self.content.addWidget(self.summary)
         self.category = ComboBox()
-        fill_options(self.category, [("", "همه سوابق")] + [(k, self.t("event_" + k)) for k in EVENT_TYPES])
+        fill_options(self.category, [("", "همه سوابق")] + [(k, self.t("event_" + k)) for k in EVENT_TYPES if k != "family"])
         self.category.currentIndexChanged.connect(self.filter_entries)
-        family = button("خانواده شهدا")
-        family.clicked.connect(lambda: self.category.setCurrentIndex(self.category.findData("family")))
-        actions(self.content, self.category, family)
+        actions(self.content, self.category)
         self.fields = RowsTable(map(self.t, ("value_name", "data_value")))
         self.timeline = RowsTable([*map(self.t, ("form_date", "field_kind", "field_title", "expiry", "attachment")),
                                    "مبلغ / مقدار × ضریب", "محل / تماس / وضعیت", self.t("field_note")])
@@ -425,7 +423,9 @@ class DossierDialog(OfficeDialog):
         box, layout = popup(self, self.t("dossiers"), 530, 550)
         title = form_field(layout, self.t("field_title"), QLineEdit(old_values.get("title", "")))
         kind = ComboBox()
-        fill_options(kind, ((key, self.t("event_" + key)) for key in EVENT_TYPES), old_values.get("type", self.category.currentData()))
+        fill_options(kind, ((key, self.t("event_" + key)) for key in EVENT_TYPES
+                            if key != "family" or old_values.get("type") == "family"),
+                     old_values.get("type", self.category.currentData()))
         form_field(layout, self.t("field_kind"), kind)
         day = form_field(layout, self.t("form_date"), DateField(old.day if old else iso_day(QDate.currentDate()), self.language))
         due = form_field(layout, self.t("expiry"), DateField(old_values.get("due", ""), self.language))

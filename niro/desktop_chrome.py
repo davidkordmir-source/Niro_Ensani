@@ -78,8 +78,9 @@ class WorkspaceChrome(QFrame):
         self.brand_mark.setPixmap(brandmark(palette, 43))
         self.commands.setIcon(icon("search", palette.accent, 17))
         self.source.setIcon(icon("excel", palette.accent, 17))
+        page_icons = {"office": "briefcase", "martyrs": "people"}
         for key, item in self.tabs.items():
-            item.setIcon(icon("briefcase" if key == "office" else key,
+            item.setIcon(icon(page_icons.get(key, key),
                               palette.accent if key == selected else palette.muted, 17))
 
 

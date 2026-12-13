@@ -60,6 +60,132 @@ class Splash(QWidget):
         self.move(screen.center() - self.rect().center())
 
 
+def _self_test_families(app, system_font, root, store, access, owner, restricted):
+    """Exercise standalone family cases through the installed UI."""
+    from unittest.mock import patch
+    from PySide6.QtWidgets import QFileDialog
+
+    from .family import FamilyStore
+    from .record_fields import DateField
+
+    def submit(button, values, receipt=None):
+        result = []
+
+        def finish():
+            form = app.activeModalWidget()
+            try:
+                for key, value in values.items():
+                    control = form.inputs[key]
+                    if isinstance(control, DateField):
+                        control.input.setText(value)
+                    elif hasattr(control, "setPlainText"):
+                        control.setPlainText(value)
+                    else:
+                        control.setText(value)
+                if receipt:
+                    with patch.object(QFileDialog, "getOpenFileName", return_value=(str(receipt), "")):
+                        form.pick_receipt.click()
+                form.save_button.click()
+                assert form.result() == form.DialogCode.Accepted, "Family form did not accept valid input"
+                result.append(True)
+            except Exception as error:
+                if form:
+                    form.reject()
+                result.append(error)
+
+        assert button.isEnabled(), "Family edit is unavailable"
+        timer = QTimer()
+        timer.setSingleShot(True)
+        timer.timeout.connect(finish)
+        timer.start(0)
+        button.click()
+        timer.stop()
+        assert result, "The family form did not open"
+        if result[0] is not True:
+            raise result[0]
+
+    details = {"full_name": "شهید آزمایشی", "national_id": "۰۰۱۲۳۴۵۶۷۸", "death_date": "2025-01-21"}
+    records = {
+        "survivors": {
+            "full_name": "بازمانده آزمایشی", "relation": "فرزند", "birth_date": "2010-03-20",
+            "national_id": "۰۰۰۰۰۱۲۳۴۵", "education": "دبیرستان", "occupation": "دانش‌آموز",
+            "account_number": "00012", "iban": "IR000000000000000000000012", "mobile": "09120000000",
+        },
+        "payments": {
+            "date": "2025-03-01", "leave_claim": "۱۵۰۰", "insurance_compensation": "2000",
+            "internal_insurance_compensation": "4000", "life_insurance": "3000",
+            "bonus": "500", "parents_salary": "1000", "payslip": "نمونه-۰۱", "notes": "پرداخت آزمایشی",
+        },
+        "gifts": {"title": "بسته آزمایشی", "recipient": "بازمانده آزمایشی", "amount": "500"},
+        "requests": {"request": "درخواست آزمایشی", "actions": "پیگیری شد"},
+        "visits": {
+            "date": "2025-08-03", "visited_person": "بازمانده آزمایشی",
+            "national_id": "0000012345", "team_members": "نماینده الف و نماینده ب", "actions": "سرکشی آزمایشی",
+        },
+    }
+    settings = QSettings(str(root / "family-preferences.ini"), QSettings.Format.IniFormat)
+    receipt = root / "example-payslip.txt"
+    receipt.write_bytes(b"Example payslip")
+    window = Window(store, settings, system_font, account=owner, access=access)
+    try:
+        window.resize(window.minimumSize())
+        window.show()
+        family_tab = window.nav["martyrs"]
+        assert window.view is None
+        assert family_tab.text() == "خانواده شهدا" and family_tab.isVisible()
+        assert family_tab.parentWidget().rect().contains(family_tab.geometry())
+        family_tab.click()
+        page = window.family_page
+        assert window.page_key == "martyrs" and window.stack.currentWidget() is page
+        submit(page.add_button, details)
+        assert page.case_table.model().rowCount() == 1
+        for key, fields in records.items():
+            panel = page.section_panels[key]
+            page.tabs.setCurrentWidget(panel)
+            submit(panel.add_button, fields, receipt if key == "payments" else None)
+            assert panel.table.model().rowCount() == 1, key
+        page.search.setText("نام دیگری")
+        assert page.case_table.model().rowCount() == 0
+        page.search.setText("۰۰۱۲۳۴۵۶۷۸")
+        assert page.case_table.model().rowCount() == 1
+    finally:
+        window.close()
+
+    reopened = FamilyStore(Store(store.directory))
+    case, = reopened.cases(owner)
+    assert case.fields["national_id"] == "0012345678"
+    records["survivors"]["national_id"] = "0000012345"
+    records["payments"]["leave_claim"] = "1500"
+    for key, fields in records.items():
+        saved, = case.records[key]
+        assert {field: saved[field] for field in fields} == fields, key
+    receipt_id = case.records["payments"][0]["receipt_id"]
+    assert reopened.receipt(owner, case, receipt_id) == b"Example payslip"
+
+    read_only = access.save(owner, "Test family reader", "test-room-family-reader", "reader", True, False)
+    viewer = Window(store, settings, system_font, account=read_only, access=access)
+    try:
+        viewer.nav["martyrs"].click()
+        assert viewer.page_key == "martyrs"
+        assert viewer.family_page.case_table.model().rowCount() == 1
+        assert not viewer.family_page.add_button.isEnabled() or viewer.family_page.add_button.isHidden()
+        try:
+            reopened.receipt(read_only, case, receipt_id)
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("Reader without export access could export a payslip")
+    finally:
+        viewer.close()
+    blocked = Window(store, settings, system_font, account=restricted, access=access)
+    try:
+        assert "martyrs" not in blocked.nav
+        blocked.set_page("martyrs")
+        assert blocked.page_key == "dashboard"
+    finally:
+        blocked.close()
+
+
 def _self_test(app, system_font, output):
     from PySide6.QtCore import QCoreApplication, QDate, QEvent, QPoint, QPointF, QRectF
     from PySide6.QtGui import QFontDatabase, QWheelEvent
@@ -131,6 +257,7 @@ def _self_test(app, system_font, output):
         report = Report("گزارش", ("نام",), (("آزمایشی",),))
         for extension in (".xlsx", ".docx", ".pptx", ".csv"):
             export(report, root / (extension[1:] + "-report" + extension))
+        _self_test_families(app, system_font, root, store, access, owner, reader)
         settings = QSettings(str(root / "preferences.ini"), QSettings.Format.IniFormat)
         settings.setValue("analytics/metrics", "department,leave,sport")
         settings.setValue("dashboard/columns/" + namespace(view.snapshot), json.dumps([city, marital]))
