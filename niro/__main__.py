@@ -190,7 +190,7 @@ def _self_test_families(app, system_font, root, store, access, owner, restricted
 def _self_test_birthdays(app, window, today):
     """Verify birthday reminders through the dossier and the Office page."""
     from PySide6.QtCore import QCalendar, QDate, QEventLoop
-    from PySide6.QtWidgets import QDialog, QLineEdit, QPushButton
+    from PySide6.QtWidgets import QDialog, QLabel, QLineEdit, QPushButton
 
     from .office_ui import BirthdaysDialog, DossierDialog
     from .widgets import ComboBox
@@ -248,8 +248,12 @@ def _self_test_birthdays(app, window, today):
     )
 
     def add_relatives(dossier):
-        wait_for(lambda: not dossier.busy, "The personnel dossier did not load")
         dossier.tabs.setCurrentWidget(dossier.relative_tab)
+
+        def ready():
+            return not dossier.busy and dossier.relative_add.isEnabled()
+
+        wait_for(ready, "The personnel dossier did not enable the birthday form after loading")
 
         def fill(form):
             form.findChild(QLineEdit, "birthday_name").setText(name)
@@ -258,12 +262,16 @@ def _self_test_birthdays(app, window, today):
             assert index >= 0, f"Missing birthday relationship: {relation}"
             kind.setCurrentIndex(index)
             form.findChild(QLineEdit, "birthday_date").setText(birthday)
-            form.findChild(QPushButton, "birthday_save").click()
-            assert form.result() == QDialog.DialogCode.Accepted
+            save = form.findChild(QPushButton, "birthday_save")
+            assert save.isEnabled(), f"The {relation} birthday save button is disabled (dossier busy: {dossier.busy})"
+            save.click()
+            warning = form.findChild(QLabel, "warning")
+            message = warning.text() if warning else ""
+            assert form.result() == QDialog.DialogCode.Accepted, f"The {relation} birthday {birthday} was rejected. {message}"
 
         for count, (name, relation, birthday) in enumerate(relatives, 1):
             in_dialog(dossier.relative_add, QDialog, fill)
-            wait_for(lambda: dossier.relative_table.model().rowCount() == count and not dossier.busy,
+            wait_for(lambda: dossier.relative_table.model().rowCount() == count and ready(),
                      f"Did not save a birthday for {relation}")
 
     in_dialog(window.office_page.actions["dossiers"][0], DossierDialog, add_relatives)

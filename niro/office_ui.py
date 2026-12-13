@@ -330,6 +330,8 @@ class DossierDialog(OfficeDialog):
         self.relative_add = button(self.t("add"), "primary")
         self.relative_edit = button(self.t("edit"))
         self.relative_remove = button(self.t("delete"), "danger")
+        for control in (self.relative_add, self.relative_edit, self.relative_remove):
+            control.setEnabled(False)
         actions(body, self.relative_add, self.relative_edit, self.relative_remove)
         self.relative_table.selectionModel().selectionChanged.connect(self.relative_selection)
         self.relative_add.clicked.connect(lambda: self.edit_relative(None))
