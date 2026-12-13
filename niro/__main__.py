@@ -180,10 +180,114 @@ def _self_test_families(app, system_font, root, store, access, owner, restricted
     blocked = Window(store, settings, system_font, account=restricted, access=access)
     try:
         assert "martyrs" not in blocked.nav
+        assert "birthdays" not in blocked.office_page.actions
         blocked.set_page("martyrs")
         assert blocked.page_key == "dashboard"
     finally:
         blocked.close()
+
+
+def _self_test_birthdays(app, window, today):
+    """Verify birthday reminders through the dossier and the Office page."""
+    from PySide6.QtCore import QCalendar, QDate, QEventLoop
+    from PySide6.QtWidgets import QDialog, QLineEdit, QPushButton
+
+    from .office_ui import BirthdaysDialog, DossierDialog
+    from .widgets import ComboBox
+
+    def wait_for(ready, description):
+        if not ready():
+            loop = QEventLoop()
+            check = QTimer()
+            check.timeout.connect(lambda: loop.quit() if ready() else None)
+            check.start(20)
+            QTimer.singleShot(2500, loop.quit)
+            loop.exec()
+            check.stop()
+        assert ready(), description
+
+    def in_dialog(button, kind, visit):
+        outcome = []
+
+        def run():
+            dialog = app.activeModalWidget()
+            try:
+                assert isinstance(dialog, kind), f"Did not open {kind.__name__}"
+                visit(dialog)
+            except Exception as error:
+                outcome.append(error)
+            else:
+                outcome.append(None)
+            if dialog is not None and dialog.isVisible():
+                dialog.reject()
+
+        timer = QTimer()
+        timer.setSingleShot(True)
+        timer.timeout.connect(run)
+        timer.start(0)
+        button.click()
+        timer.stop()
+        assert outcome, f"Could not open {kind.__name__}"
+        if outcome[0]:
+            raise outcome[0]
+
+    solar = QCalendar(QCalendar.System.Jalali)
+    parts = solar.partsFromDate(today.addDays(1))
+    year = next(year for year in range(1390, 1400)
+                if solar.dateFromParts(year, parts.month, parts.day).isValid())
+    spouse_birthday = f"{year:04}/{parts.month:02}/{parts.day:02}"
+
+    def child_birthday(offset):
+        date = today.addDays(offset)
+        return QDate(2012, date.month(), date.day()).toString("yyyy-MM-dd")
+
+    relatives = (
+        ("همسر آزمایشی", "spouse", spouse_birthday),
+        ("فرزند آزمایشی", "child", child_birthday(0)),
+        ("فرزند خارج از بازه", "child", child_birthday(3)),
+    )
+
+    def add_relatives(dossier):
+        wait_for(lambda: not dossier.busy, "The personnel dossier did not load")
+        dossier.tabs.setCurrentWidget(dossier.relative_tab)
+
+        def fill(form):
+            form.findChild(QLineEdit, "birthday_name").setText(name)
+            kind = form.findChild(ComboBox, "birthday_relation")
+            index = kind.findData(relation)
+            assert index >= 0, f"Missing birthday relationship: {relation}"
+            kind.setCurrentIndex(index)
+            form.findChild(QLineEdit, "birthday_date").setText(birthday)
+            form.findChild(QPushButton, "birthday_save").click()
+            assert form.result() == QDialog.DialogCode.Accepted
+
+        for count, (name, relation, birthday) in enumerate(relatives, 1):
+            in_dialog(dossier.relative_add, QDialog, fill)
+            wait_for(lambda: dossier.relative_table.model().rowCount() == count and not dossier.busy,
+                     f"Did not save a birthday for {relation}")
+
+    in_dialog(window.office_page.actions["dossiers"][0], DossierDialog, add_relatives)
+
+    def check_reminders(dialog):
+        assert dialog.lead.value() == 2
+        wait_for(lambda: len(dialog.items) >= 3, "Missing birthdays from the default two-day window")
+        assert {item.name: item.days_left for item in dialog.items} == {
+            "محلی": 2, "همسر آزمایشی": 1, "فرزند آزمایشی": 0,
+        }
+        model = dialog.table.model()
+        assert [model.index(row, 0).data() for row in range(model.rowCount())] == [
+            "فرزند آزمایشی", "همسر آزمایشی", "محلی",
+        ]
+
+    in_dialog(window.office_page.actions["birthdays"][0], BirthdaysDialog, check_reminders)
+
+    def alerts():
+        return window.findChildren(QMessageBox, "birthdayAlert")
+
+    wait_for(lambda: any(all(name in alert.text() for name in ("محلی", "همسر آزمایشی", "فرزند آزمایشی"))
+                         for alert in alerts()), "Missing the in-app birthday notification")
+    for alert in alerts():
+        alert.close()
 
 
 def _self_test(app, system_font, output):
@@ -212,8 +316,11 @@ def _self_test(app, system_font, output):
         marital = snapshot.columns[8].key
         start = snapshot.columns[16].key
         today = QDate.currentDate()
+        birthday = today.addDays(2)
+        birth = QDate(2000, birthday.month(), birthday.day())
         draft = {
             snapshot.columns[0].key: "آزمایشی", snapshot.columns[4].key: "0012",
+            snapshot.columns[5].key: birth.toString("yyyy-MM-dd"),
             city: "تهران", marital: "مجرد", snapshot.columns[10].key: "قطع همکاری",
             start: today.toString("yyyy/MM/dd"),
         }
@@ -292,6 +399,7 @@ def _self_test(app, system_font, output):
                 assert window.chart_selection == {city: "تهران"}
                 window.set_page("office", animate=False)
                 assert window.office_page.actions["dossiers"][0].isEnabled()
+                _self_test_birthdays(app, window, today)
                 first = today.addDays(-60)
                 summary, rows = prepare_pack(window.view, {city}, window._chart_rules(), first, today, "")
                 pictures = pack_charts(summary, "fa", window.colors)

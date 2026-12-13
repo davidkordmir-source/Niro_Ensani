@@ -22,6 +22,7 @@ from .access import Access, Account, visible_view
 from .access_ui import AccountsDialog, AuditDialog, PasswordDialog
 from .attendance_page import AttendanceDialog, AttendancePage
 from .audit import column_names, details, field_changes, message, reset_changes, row_changes
+from .birthdays import RELATIVE_KIND, birthday_notices
 from .catalog import distinct_values, report_filename
 from .dashboard import DashboardPage, summarize
 from .dashboard_tools import LayoutDialog, PhraseDialog, ResultsDialog, export_pack, meeting_settings, pack_charts, prepare_pack
@@ -34,7 +35,10 @@ from .insights import evaluate, load_dataset, prepare_profile, save_attendance, 
 from .insights_page import AnalyticsPage, SourceDialog
 from .locale import number, translate
 from .office import OfficeStore, reminders, roster
-from .office_ui import DossierDialog, OfficePage, QualityDialog, ReminderDialog, reminder_settings
+from .office_ui import (
+    BirthdaysDialog, DossierDialog, OfficePage, QualityDialog, ReminderDialog, birthday_settings, birthday_when,
+    reminder_settings,
+)
 from .pages import PeoplePage, ReportPage, SettingsPage
 from .record_fields import DEFAULT_COMBO_COLUMNS
 from .reports import Report, export
@@ -143,6 +147,8 @@ class Window(QMainWindow):
         self.chart_selection = {}
         self.reminder_busy = False
         self.reminder_count = 0
+        self.birthday_count = 0
+        self.birthday_alert = None
         self.bus = TaskBus(self)
         self.desktop_tools = DesktopTools(self)
         QShortcut(QKeySequence("Ctrl+K"), self).activated.connect(self.open_commands)
@@ -488,6 +494,9 @@ class Window(QMainWindow):
             self.chart_selection.clear()
             self.directory_rules = ()
             self.reminder_count = 0
+            self.birthday_count = 0
+            if self.birthday_alert:
+                self.birthday_alert.close()
             self._show_metadata()
         self.view = view
         valid = {column.key for column in snapshot.columns}
@@ -717,6 +726,7 @@ class Window(QMainWindow):
         self.dashboard.meeting_button.setEnabled(available and self.account.exports and not self.export_busy)
         self.office_page.set_connected(available)
         self.office_page.set_reminders(self.reminder_count)
+        self.office_page.set_birthdays(self.birthday_count)
 
     def private_fields(self, view):
         if not view:
@@ -793,6 +803,10 @@ class Window(QMainWindow):
         if self.view and self.account.sees_sensitive:
             ReminderDialog(self).exec()
 
+    def open_birthdays(self):
+        if self.view and self.account.sees_sensitive and not self.closing:
+            BirthdaysDialog(self).exec()
+
     def open_timekeeping(self):
         if self.view and self.account.sees_sensitive:
             TimekeepingDialog(self).exec()
@@ -802,29 +816,36 @@ class Window(QMainWindow):
             QualityDialog(self).exec()
 
     def schedule_reminders(self):
-        if self.view and self.account.sees_sensitive:
+        if self.view and self.account.sees_sensitive and not self.closing:
             self.reminder_timer.start()
 
     def _refresh_reminders(self):
         view = self.view
-        if not view or not self.account.sees_sensitive:
+        if not view or not self.account.sees_sensitive or self.closing:
             return
         if self.reminder_busy:
             self.schedule_reminders()
             return
         self.reminder_busy = True
         _, lead, dates, required = reminder_settings(self, view)
+        _, birthday_lead = birthday_settings(self, view)
         scope, today = namespace(view.snapshot), QDate.currentDate()
 
         def scan():
-            return reminders(view, roster(view), self.office_store.entries(scope, "profile"), today, lead, dates, required)
+            deadlines = reminders(view, roster(view), self.office_store.entries(scope, "profile"),
+                                  today, lead, dates, required)
+            birthdays = birthday_notices(view, self.office_store.entries(scope, RELATIVE_KIND), today, birthday_lead)
+            return deadlines, birthdays
 
-        def ready(items, error):
-            count = len(items or ())
+        def ready(result, error):
             self.reminder_busy = False
-            if self.view is not view:
+            if self.closing or not self.account.sees_sensitive:
+                return
+            if self.view is not view or today != QDate.currentDate() or birthday_lead != birthday_settings(self, view)[1]:
                 self.schedule_reminders()
             elif not error:
+                items, birthdays = result
+                count = len(items)
                 self.reminder_count = count
                 self.office_page.set_reminders(count)
                 key = "office/notified/" + scope + self._session_suffix()
@@ -847,8 +868,62 @@ class Window(QMainWindow):
                         alert.setText("\n".join(lines))
                         alert.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
                         alert.show()
+                self.present_birthdays(birthdays, scope, today)
 
         self.bus.submit(scan, ready)
+
+    def present_birthdays(self, items, scope, today):
+        self.birthday_count = len(items)
+        self.office_page.set_birthdays(len(items))
+        if not items:
+            if self.birthday_alert:
+                self.birthday_alert.close()
+            return
+
+        key = "office/birthday-notified/" + scope + self._session_suffix()
+        date = today.toString("yyyy-MM-dd")
+        try:
+            state = json.loads(self.settings.value(key, "{}", str))
+            seen = set(state["seen"]) if state.get("date") == date else set()
+        except (AttributeError, KeyError, TypeError, ValueError):
+            seen = set()
+        keys = {item.key for item in items}
+        fresh = keys - seen
+        if not fresh and self.birthday_alert is None:
+            return
+
+        lines = []
+        for item in items[:5]:
+            employee = item.person.label(self.t("worksheet_row") + " " + self.n(item.person.row))
+            when = birthday_when(self, item.days_left)
+            if item.relation == "employee":
+                lines.append(self.t("birthday_employee_notice", name=item.name or employee, when=when))
+            else:
+                lines.append(self.t("birthday_relative_notice", name=item.name, employee=item.person.name or employee,
+                                    relation=self.t("birthday_" + item.relation), when=when))
+
+        if self.birthday_alert is None:
+            alert = QMessageBox(self)
+            self.birthday_alert = alert
+            alert.setObjectName("birthdayAlert")
+            alert.setWindowModality(Qt.WindowModality.NonModal)
+            alert.setTextFormat(Qt.TextFormat.PlainText)
+            alert.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            open_list = alert.addButton(self.t("birthdays"), QMessageBox.ButtonRole.ActionRole)
+            alert.addButton(self.t("close"), QMessageBox.ButtonRole.RejectRole)
+
+            def finish(_):
+                self.birthday_alert = None
+                if alert.clickedButton() is open_list:
+                    QTimer.singleShot(0, self.open_birthdays)
+
+            alert.finished.connect(finish)
+        alert = self.birthday_alert
+        alert.setWindowTitle(self.t("birthdays_count", number=self.n(len(items))))
+        alert.setText("\n".join(lines))
+        alert.show()
+        if fresh:
+            self.settings.setValue(key, json.dumps({"date": date, "seen": sorted(seen | keys)}))
 
     def _analysis_preferences(self, view):
         if view is None:
@@ -1506,6 +1581,9 @@ class Window(QMainWindow):
             self.closing = True
             self.sync_timer.stop()
             self.reminder_timer.stop()
+            self.daily_check.stop()
+            if self.birthday_alert:
+                self.birthday_alert.close()
             self._finish_transition()
             self.desktop_tools.close()
             event.accept()

@@ -26,6 +26,8 @@ _ENTRY_FIELDS = {
     },
     "leave": {"end": "date_last", "minutes": "leave_minutes", "note": "field_note"},
     "allowance": {"end": "date_last", "minutes": "allowance_minutes"},
+    "birthday_relative": {"name": "birthday_person_name", "relation": "birthday_relation",
+                          "birth_date": "birthday_birth_date"},
 }
 
 
@@ -34,6 +36,8 @@ def _entry_values(kind, day, data):
     for key, value in data.items():
         if kind == "profile" and key == "type":
             value = message("event_" + value)
+        elif kind == "birthday_relative" and key == "relation":
+            value = message("birthday_" + value)
         elif value is not None and (kind, key) in (("punch", "in"), ("punch", "out"), ("shift", "start"), ("shift", "end")):
             hour, minute = divmod(value % 1440, 60)
             time = f"{hour:02}:{minute:02}"

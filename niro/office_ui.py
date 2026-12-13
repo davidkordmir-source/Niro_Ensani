@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from .audit import column_names, details, field_changes, message, row_changes
+from .birthdays import RELATIONS, RELATIVE_KIND, birth_date_columns, birthday_notices
 from .insights import date_label
 from .locale import number, translate
 from .office import EVENT_TYPES, Entry, deadline_column, iso_day, preview_edits, reminders, roster, workbook_issues
@@ -197,17 +198,21 @@ class OfficePage(QWidget):
         self.notice = label("", "chip", True)
         self.notice.hide()
         layout.addWidget(self.notice)
+        self.birthday_notice = label("", "chip", True)
+        self.birthday_notice.hide()
+        layout.addWidget(self.birthday_notice)
         tiles = QGridLayout()
         tiles.setSpacing(12)
         self.actions = {}
         choices = [
             ("dossiers", "people", window.open_dossier), ("reminders", "attendance", window.open_reminders),
+            ("birthdays", "attendance", window.open_birthdays),
             ("timekeeping", "attendance", window.open_timekeeping), ("health", "excel", window.open_quality),
             ("query", "search", window.open_phrase),
             ("access", "shield", window.open_access), ("audit", "reports", window.open_audit),
         ]
         account = window.account
-        visible = ("dossiers", "reminders", "timekeeping", "health", "query") if account.sees_sensitive else ("query",)
+        visible = ("dossiers", "reminders", "birthdays", "timekeeping", "health", "query") if account.sees_sensitive else ("query",)
         if account.manages_accounts:
             visible = (*visible, "access")
         if account.reviews_history:
@@ -242,6 +247,10 @@ class OfficePage(QWidget):
         self.notice.setText(self.window.t("next_deadlines", number=self.window.n(count)))
         self.notice.setVisible(bool(count))
 
+    def set_birthdays(self, count):
+        self.birthday_notice.setText(self.window.t("birthdays_count", number=self.window.n(count)))
+        self.birthday_notice.setVisible(bool(count and self.window.account.sees_sensitive))
+
     def recolor(self, palette):
         for button_, mark in self.actions.values():
             button_.setIcon(icon(mark, palette.accent, 17))
@@ -251,6 +260,7 @@ class DossierDialog(OfficeDialog):
     def __init__(self, window, selected=None):
         super().__init__(window, "dossiers")
         self.people = roster(self.view)
+        self.relative_token_counts = Counter(token for person in self.people for token in person.tokens)
         self.entries = ()
         self.person = ComboBox()
         fill_options(self.person, ((item.ref, self.staff_label(item)) for item in self.people), selected)
@@ -289,10 +299,11 @@ class DossierDialog(OfficeDialog):
         self.fields = RowsTable(map(self.t, ("value_name", "data_value")))
         self.timeline = RowsTable([*map(self.t, ("form_date", "field_kind", "field_title", "expiry", "attachment")),
                                    "مبلغ / مقدار × ضریب", "محل / تماس / وضعیت", self.t("field_note")])
-        tabs = QTabWidget()
-        tabs.addTab(self.timeline, self.t("timeline"))
-        tabs.addTab(self.fields, self.t("contact_sheet"))
-        self.content.addWidget(tabs, 1)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self.timeline, self.t("timeline"))
+        self.tabs.addTab(self.fields, self.t("contact_sheet"))
+        self.build_relative_tab()
+        self.content.addWidget(self.tabs, 1)
         self.add_entry = button(self.t("add"), "primary")
         self.edit_entry = button(self.t("edit"))
         self.delete_entry = button(self.t("delete"), "danger")
@@ -307,7 +318,100 @@ class DossierDialog(OfficeDialog):
         self.timeline.doubleClicked.connect(lambda: self.edit(self.timeline.chosen(self.entries)))
         self.delete_entry.clicked.connect(self.remove)
         self.copy_attachment.clicked.connect(self.download)
+        self.tabs.currentChanged.connect(self.update_tab_actions)
         QTimer.singleShot(0, self.refresh)
+
+    def build_relative_tab(self):
+        self.relatives = ()
+        self.relative_tab = QWidget()
+        body = QVBoxLayout(self.relative_tab)
+        self.relative_table = RowsTable(map(self.t, ("birthday_person_name", "birthday_relation", "birthday_birth_date")))
+        body.addWidget(self.relative_table, 1)
+        self.relative_add = button(self.t("add"), "primary")
+        self.relative_edit = button(self.t("edit"))
+        self.relative_remove = button(self.t("delete"), "danger")
+        actions(body, self.relative_add, self.relative_edit, self.relative_remove)
+        self.relative_table.selectionModel().selectionChanged.connect(self.relative_selection)
+        self.relative_add.clicked.connect(lambda: self.edit_relative(None))
+        self.relative_edit.clicked.connect(lambda: self.edit_relative(self.relative_table.chosen(self.relatives)))
+        self.relative_table.doubleClicked.connect(lambda: self.edit_relative(self.relative_table.chosen(self.relatives)))
+        self.relative_remove.clicked.connect(self.remove_relative)
+        self.tabs.addTab(self.relative_tab, self.t("birthday_relatives"))
+
+    def update_tab_actions(self):
+        timeline = self.tabs.currentWidget() is self.timeline
+        for control in (self.category, self.add_entry, self.edit_entry, self.delete_entry, self.copy_attachment):
+            control.setVisible(timeline)
+
+    def relative_selection(self):
+        person = self.selected()
+        entry = self.relative_table.chosen(self.relatives)
+        self.relative_add.setEnabled(bool(person and self.relative_tokens(person) and self.account.edits))
+        self.relative_edit.setEnabled(bool(entry and self.account.edits))
+        self.relative_remove.setEnabled(bool(entry and self.account.deletes))
+
+    def relative_tokens(self, person):
+        return tuple(token for token in person.tokens if self.relative_token_counts[token] == 1)
+
+    def show_relatives(self, entries):
+        self.relatives = tuple(entry for entry in entries if entry.data.get("relation") in RELATIONS)
+        self.relative_table.replace((entry.data.get("name", ""), self.t("birthday_" + entry.data["relation"]),
+                                     entry.data.get("birth_date") or self.day_label(entry.day))
+                                    for entry in self.relatives)
+        self.relative_selection()
+
+    def edit_relative(self, old):
+        person = self.selected()
+        tokens = self.relative_tokens(person) if person else ()
+        if not (tokens and self.account.edits and not self.busy and self.current()):
+            return
+        values = old.data if old else {}
+        box, layout = popup(self, self.t("birthday_relatives"), 520, 285)
+        name = form_field(layout, self.t("birthday_person_name"), QLineEdit(values.get("name", "")))
+        name.setObjectName("birthday_name")
+        name.setMaxLength(200)
+        relation = form_field(layout, self.t("birthday_relation"), ComboBox())
+        relation.setObjectName("birthday_relation")
+        fill_options(relation, ((key, self.t("birthday_" + key)) for key in RELATIONS), values.get("relation"))
+        birthday = form_field(layout, self.t("birthday_birth_date"),
+                              DateField(values.get("birth_date") or (old.day if old else ""), self.language))
+        birthday.input.setObjectName("birthday_date")
+        notice = label("", "warning", True)
+        layout.addWidget(notice)
+        save = button(self.t("save"), "primary")
+        save.setObjectName("birthday_save")
+        cancel = button(self.t("cancel"))
+        cancel.clicked.connect(box.reject)
+        actions(layout, save, cancel)
+
+        def validate():
+            day = date_from_text(birthday.text())
+            if not name.text().strip() or not day.isValid() or day > QDate.currentDate():
+                notice.setText(self.t("birthday_invalid"))
+                return
+            box.accept()
+
+        save.clicked.connect(validate)
+        name.setFocus()
+        if box.exec() != QDialog.DialogCode.Accepted or not self.current():
+            return
+        raw = birthday.text().strip()
+        data = {"name": name.text().strip(), "relation": relation.currentData(), "birth_date": raw}
+        day = iso_day(date_from_text(raw))
+        entry = (Entry(RELATIVE_KIND, old.subject, day, data, old.key) if old
+                 else Entry(RELATIVE_KIND, tokens[0], day, data))
+        subjects = {entry.subject: self.staff_label(person)}
+        self.run(lambda: self.office.save(self.scope, (entry,), self.actor, "birthday_relative_saved",
+                                          subjects=subjects), self.changed)
+
+    def remove_relative(self):
+        person = self.selected()
+        entry = self.relative_table.chosen(self.relatives)
+        if (person and entry and self.account.deletes and not self.busy and self.current()
+                and confirm(self, self.t("delete"), self.t("confirm_remove"))):
+            subject = self.staff_label(person)
+            self.run(lambda: self.office.remove(self.scope, entry, self.actor, "birthday_relative_removed",
+                                                subject=subject), self.changed)
 
     def selected(self):
         return next((item for item in self.people if item.ref == self.person.currentData()), None)
@@ -324,6 +428,7 @@ class DossierDialog(OfficeDialog):
         self.photo.clear()
         self.history = ()
         self.message("")
+        self.show_relatives(())
         self.filter_entries()
         values = zip(self.view.snapshot.columns, person.values) if person else ()
         self.fields.replace((col.title(self.language), value) for col, value in values if value)
@@ -333,14 +438,18 @@ class DossierDialog(OfficeDialog):
             self.problem("unmatched_staff")
         elif person:
             def load():
-                photos = self.office.entries(self.scope, "photo", set(person.tokens))
+                tokens = set(person.tokens)
+                photos = self.office.entries(self.scope, "photo", tokens)
                 image = self.office.attachment(self.scope, photos[0]) if len(photos) == 1 else None
-                return self.office.entries(self.scope, "profile", set(person.tokens)), image
+                history = self.office.entries(self.scope, "profile", tokens)
+                relatives = self.office.entries(self.scope, RELATIVE_KIND, set(self.relative_tokens(person)))
+                return history, image, relatives
 
             self.run(load, self.show_entries)
 
     def show_entries(self, result):
-        self.history, image = result
+        self.history, image, relatives = result
+        self.show_relatives(relatives)
         if image:
             pix = QPixmap()
             if pix.loadFromData(image):
@@ -605,6 +714,68 @@ class ReminderDialog(OfficeDialog):
         selected = self.table.chosen(self.items)
         if selected and self.current():
             DossierDialog(self.window, selected.person.ref).exec()
+
+
+def birthday_settings(window, view):
+    key = "office/birthday-lead/" + namespace(view.snapshot) + window._session_suffix()
+    return key, min(30, max(0, window.settings.value(key, 2, int)))
+
+
+def birthday_when(window, days):
+    if days == 0:
+        return window.t("birthday_today")
+    if days == 1:
+        return window.t("birthday_tomorrow")
+    return window.t("birthday_in_days", number=window.n(days))
+
+
+class BirthdaysDialog(OfficeDialog):
+    def __init__(self, window):
+        super().__init__(window, "birthdays")
+        self.setting, lead = birthday_settings(window, self.view)
+        self.items = ()
+        self.lead = QSpinBox()
+        self.lead.setRange(0, 30)
+        self.lead.setValue(lead)
+        form_field(self.content, self.t("birthday_lead_days"), self.lead)
+        if not birth_date_columns(self.view):
+            self.content.addWidget(label(self.t("birthday_no_column"), "muted", True))
+        self.summary = label("", "smallMuted", True)
+        self.content.addWidget(self.summary)
+        self.table = RowsTable(map(self.t, ("birthday_person_name", "birthday_relation", "pick_person",
+                                           "birthday_due", "birthday_when")))
+        self.content.addWidget(self.table, 1)
+        refresh = button(self.t("refresh"))
+        actions(self.content, refresh)
+        refresh.clicked.connect(self.refresh)
+        self.lead.editingFinished.connect(self.refresh)
+        self.table.doubleClicked.connect(self.dossier)
+        QTimer.singleShot(0, self.refresh)
+
+    def refresh(self):
+        if self.busy or not self.current():
+            return
+        lead = self.lead.value()
+        if lead != birthday_settings(self.window, self.view)[1]:
+            self.window.settings.setValue(self.setting, lead)
+            self.window.schedule_reminders()
+        today = QDate.currentDate()
+        self.run(lambda: birthday_notices(self.view, self.office.entries(self.scope, RELATIVE_KIND), today, lead),
+                 self.present)
+
+    def present(self, items):
+        self.items = items
+        self.summary.setText(self.t("birthdays_count", number=self.num(len(items))) if items else self.t("birthdays_empty"))
+        self.table.replace((item.name, self.t("birthday_" + item.relation), self.staff_label(item.person),
+                            self.day_label(item.due), birthday_when(self.window, item.days_left)) for item in items)
+
+    def dossier(self):
+        selected = self.table.chosen(self.items)
+        if selected and self.current():
+            dialog = DossierDialog(self.window, selected.person.ref)
+            if selected.relation != "employee":
+                dialog.tabs.setCurrentWidget(dialog.relative_tab)
+            dialog.exec()
 
 
 class QualityDialog(OfficeDialog):
