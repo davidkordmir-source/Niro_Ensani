@@ -63,3 +63,9 @@ https://pypi.org/project/pypdfium2/5.15.2/
 The Persian and English models under app/niro/assets/tessdata are distributed
 under Apache 2.0 from tessdata_fast 4.1.0.
 https://github.com/tesseract-ocr/tessdata_fast/tree/65727574dfcd264acbb0c3e07860e4e9e9b22185
+
+HEIF photo decoding and legacy XLS import
+Pillow-Heif, its bundled codecs and xlrd are included with upstream license
+notices under app/vendor.
+https://pypi.org/project/pillow-heif/1.1.1/
+https://pypi.org/project/xlrd/2.0.2/

@@ -2,9 +2,9 @@
 
 from unittest.mock import patch
 
-from PySide6.QtCore import QBuffer, QEventLoop, QIODevice, QItemSelectionModel, QPoint, QSettings, QTimer
+from PySide6.QtCore import QBuffer, QEventLoop, QIODevice, QItemSelectionModel, QPoint, QPointF, QSettings, QTimer
 from PySide6.QtGui import QFont, QImage, QPainter, QPdfWriter
-from PySide6.QtWidgets import QDialog, QFileDialog, QLineEdit, QPlainTextEdit, QPushButton
+from PySide6.QtWidgets import QDialog, QFileDialog, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton
 
 from .office import Entry, OfficeStore, iso_day, roster
 from .state import Store, namespace
@@ -278,3 +278,93 @@ def smoke_workspace(app, window, root, today):
     _check_word_forms(app, window, root, family)
     _check_import(app, window, root)
     _check_recovery(window, root, family, task, entry, content)
+    _check_database_and_dashboard(app, window, root, entry, content)
+
+
+def _check_database_and_dashboard(app, window, root, entry, content):
+    from hashlib import sha256
+
+    import xlsxwriter
+    from PIL import Image
+
+    from .bank import PersonnelBank
+    from .import_batch_ui import ImportBatchDialog
+    from .office_ui import DossierDialog
+    from .photos import photo_extensions, portrait_bytes
+
+    workbook = window.view.snapshot
+    original = sha256(workbook.path.read_bytes()).digest()
+    scope = namespace(workbook)
+    birthday_entries = window.office_store.entries(scope, "birthday_relative")
+
+    def migrate(dialog):
+        assert dialog.database and dialog.migrate_button.isEnabled()
+        with patch("niro.import_batch_ui.confirm", return_value=True):
+            dialog.migrate_button.click()
+            _wait_for(lambda: window.database_active and not dialog.busy, "Database migration did not complete")
+
+    _visit_dialog(app, window.open_database, ImportBatchDialog, migrate)
+    assert namespace(window.view.snapshot) == scope
+    person = roster(window.view)[0]
+    assert entry.subject in person.tokens and window.office_store.attachment(scope, entry) == content
+    assert window.office_store.entries(scope, "birthday_relative", set(person.tokens)) == birthday_entries
+    assert sha256(workbook.path.read_bytes()).digest() == original
+
+    incoming = root / "bank-next-smoke.xlsx"
+    with xlsxwriter.Workbook(incoming) as bank_source:
+        sheet = bank_source.add_worksheet()
+        sheet.write_row(0, 0, ("کد پرسنلی", "نام", "واحد نمونه"))
+        sheet.write_row(1, 0, ("01000", "کارمند آزمایشی جدید", "خدمات"))
+
+    def import_excel(dialog):
+        dialog.load_source(incoming)
+        _wait_for(lambda: dialog.source is not None and not dialog.busy, "Database import did not read an Excel source")
+        dialog.preview_button.click()
+        _wait_for(lambda: dialog.plan is not None and not dialog.busy, "Database import did not produce a preview")
+        assert dialog.plan.rows[0].status == "add"
+        dialog.select_all_button.click()
+        with patch("niro.import_batch_ui.confirm", return_value=True):
+            dialog.commit_button.click()
+            _wait_for(lambda: not dialog.busy, "Database import did not commit")
+        assert len(window.view.records) == 2 and window.bank.can_undo()
+
+    _visit_dialog(app, window.open_database, ImportBatchDialog, import_excel)
+    reopened = PersonnelBank(Store(window.store.directory)).view()
+    assert reopened.records == window.view.records
+    assert "01000" in reopened.records[-1].values
+
+    photo_extensions()
+    image = Image.new("RGB", (240, 180), "#267467")
+    jpg = root / "portrait.JPG"
+    heic = root / "portrait.HEIC"
+    image.save(jpg)
+    image.save(heic, "HEIF")
+    assert portrait_bytes(heic), "HEIC codec did not load from the installer"
+
+    def load_portrait(dialog):
+        _wait_for(lambda: dialog.tasks_button.isEnabled() and not dialog.busy, "Dossier did not load after migration")
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(jpg), "")), patch.object(
+            QMessageBox, "information"
+        ):
+            dialog.import_photos(True)
+            _wait_for(lambda: not dialog.photo.pixmap().isNull() and not dialog.busy, "JPG did not load in the dossier")
+
+    _visit_dialog(app, lambda: window.open_dossier(person.ref), DossierDialog, load_portrait)
+
+    window.set_page("dashboard", animate=False)
+    board = window.dashboard.board
+    window.dashboard.layout_button.setChecked(True)
+    assert {"metric:0", "metric:1", "metric:2", "trend", "employment"} <= board.positions.keys()
+    stat = board.positions["metric:0"]
+    assert board.begin("metric:0", QPointF(0, 0), False)
+    board.end(QPointF(-board._pitch() * 4, 3 * 64))
+    moved = board.positions["metric:0"]
+    assert moved.x != stat.x and moved.y != stat.y
+    board.adjust("metric:0", 1, 1, resize=True)
+    resized = board.positions["metric:0"]
+    assert resized.width > moved.width and resized.height > moved.height
+    assert not any(tile.overlaps(resized) for key, tile in board.positions.items() if key != "metric:0")
+    assert window._board_settings()["metric:0"] == resized.values()
+    window._show_metadata()
+    assert board.positions["metric:0"] == resized
+    window.dashboard.layout_button.setChecked(False)

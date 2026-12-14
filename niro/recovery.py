@@ -16,6 +16,7 @@ from zipfile import BadZipFile, ZIP_STORED, ZipFile
 
 from . import __version__
 from .audit import details
+from .bank import SCHEMA as BANK_SCHEMA
 from .family import FamilyStore
 from .state import _protect, namespace
 from .tasks import TaskSource, TaskStore
@@ -30,9 +31,10 @@ _PREFS = "preferences.json"
 _STORAGE = "dpapi" if os.name == "nt" else "local"
 _CHUNK = 4 * 1024 * 1024
 _FORMAT = 1
-_SETTING_KEYS = frozenset(("name", "language", "theme", "font"))
+_SETTING_KEYS = frozenset(("name", "language", "theme", "font", "bank/source"))
 _SETTING_PREFIXES = ("analytics/", "dashboard/", "formfields/", "office/")
 _SCHEMA = {
+    **BANK_SCHEMA,
     "overlays": {"workbook", "uid", "payload"},
     "audit": {"id", "created", "actor", "scope", "operation", "detail"},
     "accounts": {"key", "name", "role", "sensitive", "exports", "salt", "verifier"},
@@ -205,7 +207,7 @@ def make_backup(store, account, path, snapshot=None, *, include_workbook=False, 
         raise RecoveryError("protected_destination")
     if snapshot and (path.resolve() == snapshot.path.resolve() or (path.exists() and path.samefile(snapshot.path))):
         raise RecoveryError("cannot_overwrite_source")
-    _write_archive(store.path, path, snapshot, include_workbook, settings)
+    _write_archive(store.path, path, snapshot, include_workbook and not (snapshot and snapshot.bank_scope), settings)
     store.audit(account.name, "", "profile_backup_created", details(location="profile_recovery"))
 
 

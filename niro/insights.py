@@ -306,15 +306,17 @@ def load_dataset(view: View | None, overrides: dict[str, str] | None = None) -> 
     return Dataset(view, tuple(people), profile, sports, events, invalid, sum(event.duplicate for event in events), issues)
 
 
-def prepare_profile(data: Dataset, backup):
+def prepare_profile(data: Dataset, backup, *, bank=None, actor=""):
     snapshot = data.view.snapshot
     rows = tuple((snapshot.sheet.key, item.personnel, item.national, item.name, "", "", "", "", "", "")
                  for item in data.people if item.stable)
+    if bank:
+        return bank.create_companion(snapshot.revision, PROFILE_SHEET, PROFILE_HEADERS, rows, actor)
     return create_companion_sheet(snapshot, PROFILE_SHEET, PROFILE_HEADERS, rows, backup)
 
 
 def save_attendance(data: Dataset, person_ref: str | None, day: QDate, session: str, status: str,
-                    row: int | None, deleting: bool, backup) -> Snapshot:
+                    row: int | None, deleting: bool, backup, *, bank=None, actor=""):
     primary = data.view.snapshot
     existing = next((event for event in data.attendance if event.row == row), None) if row else None
     if row is not None and existing is None:
@@ -346,6 +348,8 @@ def save_attendance(data: Dataset, person_ref: str | None, day: QDate, session: 
     if data.attendance_sheet is None:
         if deleting or row is not None:
             raise WorkbookError("source_changed")
+        if bank:
+            return bank.create_companion(primary.revision, SPORT_SHEET, SPORT_HEADERS, (values,), actor)
         return create_companion_sheet(primary, SPORT_SHEET, SPORT_HEADERS, (values,), backup)
 
     target = data.attendance_sheet
@@ -353,6 +357,8 @@ def save_attendance(data: Dataset, person_ref: str | None, day: QDate, session: 
     if not deleting and any(label_key(title) not in names for title in SPORT_HEADERS):
         raise WorkbookError("attendance_columns")
     updates = {} if deleting else {names[label_key(title)]: value for title, value in zip(SPORT_HEADERS, values)}
+    if bank:
+        return bank.change(target, "delete" if deleting else "edit" if row else "add", row, updates, actor)
     update_workbook(target, "delete" if deleting else "edit" if row else "add", row, updates, backup)
     return read_workbook(primary.path, (primary.sheet.key, primary.sheet.label))
 

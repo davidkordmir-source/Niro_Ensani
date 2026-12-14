@@ -288,4 +288,5 @@ def visible_view(view, account, private_columns=()):
     records = tuple(replace(person, values=values(person.values), source=rows[person.source.number] if person.source else None,
                             overlay=overlay(person)) for person in view.records)
     counts = type(view.identity_counts)({item: count for item, count in view.identity_counts.items() if item[0] in keys})
-    return replace(view, snapshot=replace(snapshot, columns=columns, rows=tuple(rows.values())), records=records, identity_counts=counts)
+    return replace(view, snapshot=replace(snapshot, columns=columns, rows=tuple(rows.values()), related=()),
+                   records=records, identity_counts=counts)

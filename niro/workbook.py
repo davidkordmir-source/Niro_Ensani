@@ -95,6 +95,7 @@ class SourceRow:
     number: int
     values: tuple[str, ...]
     formulas: frozenset[str] = frozenset()
+    links: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +114,8 @@ class Snapshot:
     sheets: tuple[Sheet, ...]
     columns: tuple[Column, ...]
     rows: tuple[SourceRow, ...]
+    bank_scope: str = ""
+    related: tuple[Snapshot, ...] = ()
 
 
 def stamp(path: Path) -> tuple[int, ...]:
@@ -120,8 +123,8 @@ def stamp(path: Path) -> tuple[int, ...]:
     return info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino, info.st_dev
 
 
-def _read_bytes(path: Path) -> tuple[bytes, tuple[int, ...]]:
-    if path.suffix.lower() != ".xlsx":
+def _read_bytes(path: Path, *, xlsx_only=True) -> tuple[bytes, tuple[int, ...]]:
+    if xlsx_only and path.suffix.lower() != ".xlsx":
         raise WorkbookError("xlsx_only")
     before = stamp(path)
     with path.open("rb") as handle:
@@ -304,7 +307,7 @@ class _Reader:
                 pass
         return raw
 
-    def select(self, preferred: str | tuple[str, str] | None) -> "_SheetData":
+    def candidates(self, preferred: str | tuple[str, str] | None):
         key, label = preferred if isinstance(preferred, tuple) else (preferred, preferred)
 
         def priority(sheet):
@@ -320,11 +323,15 @@ class _Reader:
         )
         if not candidates:
             raise WorkbookError("no_headers")
-        for sheet in candidates:
+        return [(sheet, priority(sheet) < 2) for sheet in candidates]
+
+    def select(self, preferred: str | tuple[str, str] | None) -> "_SheetData":
+        candidates = self.candidates(preferred)
+        for sheet, explicit in candidates:
             loaded = _SheetData(self, sheet)
-            if loaded.columns or priority(sheet) < 2:
+            if loaded.columns or explicit:
                 return loaded
-        return _SheetData(self, candidates[0])
+        return _SheetData(self, candidates[0][0])
 
 
 def _row_cells(row: ET._Element) -> dict[int, ET._Element]:
@@ -576,6 +583,128 @@ def read_workbook(path: Path, preferred: str | tuple[str, str] | None = None) ->
     return _snapshot(path, raw, signature, preferred)
 
 
+def _read_tabular_rows(reader, sheet):
+    """Scan just the selected tab without keeping a worksheet tree in memory."""
+    header = 0
+    last, left, right = MAX_ROW, 1, MAX_COL
+    candidates = []
+    for path in _parts(reader.archive, sheet.part, "table").values():
+        table = _xml(reader.archive, path)
+        if table.get("headerRowCount", "1") != "0":
+            start_col, start_row, end_col, end_row = _bounds(table.get("ref", ""))
+            candidates.append((start_row, start_col, end_col, end_row - int(table.get("totalsRowCount", "0"))))
+    if candidates:
+        header, left, right, last = min(candidates)
+    columns, rows, counts = (), [], Counter()
+    number = 0
+    with reader.archive.open(sheet.part) as stream:
+        for _, node in ET.iterparse(stream, events=("end",), tag=_tag("row"), resolve_entities=False, no_network=True):
+            number = int(node.get("r", str(number + 1)))
+            if header <= number <= last:
+                cells = _row_cells(node)
+                if not columns and (not header or number == header):
+                    headings = []
+                    for index, value in sorted(cells.items()):
+                        if left <= index <= right and (title := reader._value(value).strip()):
+                            key = label_key(title)
+                            counts[key] += 1
+                            headings.append(Column(key if counts[key] == 1 else f"{key}{COLUMN_KEY}{counts[key]}",
+                                                   title, index))
+                    columns = tuple(headings)
+                elif columns and number > header:
+                    values, formulas = [], set()
+                    for col in columns:
+                        cell = cells.get(col.index)
+                        values.append(reader._value(cell))
+                        if cell is not None and cell.find(_tag("f")) is not None:
+                            formulas.add(col.key)
+                    if any(value.strip() for value in values) or formulas:
+                        rows.append(SourceRow(number, tuple(values), frozenset(formulas)))
+            node.clear()
+            parent = node.getparent()
+            while node.getprevious() is not None:
+                del parent[0]
+    return columns, tuple(rows)
+
+
+def read_import_workbook(path: Path, preferred: str | tuple[str, str] | None = None) -> Snapshot:
+    """Read values, cached formulas, headers, and zeros for the SQLite import preview."""
+    path = path.resolve()
+    if path.suffix.casefold() == ".xls":
+        return _read_xls_import(path, preferred)
+    if path.suffix.casefold() not in (".xlsx", ".xlsm"):
+        raise WorkbookError("bank_excel_only")
+    raw, signature = _read_bytes(path, xlsx_only=False)
+    try:
+        with ZipFile(BytesIO(raw)) as archive:
+            reader = _Reader(archive)
+            for sheet, explicit in reader.candidates(preferred):
+                columns, rows = _read_tabular_rows(reader, sheet)
+                if columns or explicit:
+                    return Snapshot(path, signature, sha256(raw).hexdigest(), sheet, reader.sheets, columns, rows)
+            raise WorkbookError("no_headers")
+    except (BadZipFile, KeyError, IndexError, ValueError, ET.XMLSyntaxError, RuntimeError) as error:
+        raise WorkbookError("invalid_workbook") from error
+
+
+def _read_xls_import(path, preferred):
+    import xlrd
+
+    raw, signature = _read_bytes(path, xlsx_only=False)
+    key, label = preferred if isinstance(preferred, tuple) else (preferred, preferred)
+    try:
+        book = xlrd.open_workbook(file_contents=raw, on_demand=True, formatting_info=True)
+        try:
+            sheets = tuple(Sheet(str(index), name, str(index)) for index, name in enumerate(book.sheet_names()))
+            ordered = sorted(sheets, key=lambda sheet: (sheet.label != label, sheet.key != key))
+
+            def text(tab, row, col):
+                cell = tab.cell(row, col)
+                if cell.ctype in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK, xlrd.XL_CELL_ERROR):
+                    return ""
+                if cell.ctype == xlrd.XL_CELL_DATE:
+                    date = xlrd.xldate_as_datetime(cell.value, book.datemode)
+                    if 0 <= cell.value < 1:
+                        return date.strftime("%H:%M:%S")
+                    return date.isoformat(sep=" ") if date.hour or date.minute or date.second else date.date().isoformat()
+                if cell.ctype == xlrd.XL_CELL_BOOLEAN:
+                    return "1" if cell.value else "0"
+                if cell.ctype == xlrd.XL_CELL_NUMBER:
+                    format_key = book.xf_list[cell.xf_index].format_key if cell.xf_index is not None else 0
+                    style = book.format_map.get(format_key)
+                    if style and re.fullmatch(r"0{2,}", style.format_str) and cell.value.is_integer():
+                        return str(int(cell.value)).zfill(len(style.format_str))
+                    return format(Decimal(str(cell.value)).normalize(), "f")
+                return str(cell.value)
+
+            for sheet in ordered:
+                tab = book.sheet_by_index(int(sheet.key))
+                columns, rows, counts = (), [], Counter()
+                for row_index in range(tab.nrows):
+                    if not columns:
+                        headings = []
+                        for col in range(tab.row_len(row_index)):
+                            title = text(tab, row_index, col).strip()
+                            if title:
+                                name = label_key(title)
+                                counts[name] += 1
+                                headings.append(Column(name if counts[name] == 1 else f"{name}{COLUMN_KEY}{counts[name]}",
+                                                       title, col + 1))
+                        columns = tuple(headings)
+                    else:
+                        values = tuple(text(tab, row_index, col.index - 1) if col.index <= tab.row_len(row_index) else ""
+                                       for col in columns)
+                        if any(value.strip() for value in values):
+                            rows.append(SourceRow(row_index + 1, values))
+                if columns or sheet.label == label or sheet.key == key:
+                    return Snapshot(path, signature, sha256(raw).hexdigest(), sheet, sheets, columns, tuple(rows))
+        finally:
+            book.release_resources()
+    except (xlrd.XLRDError, xlrd.XLDateError, IndexError, ValueError, KeyError, OverflowError) as error:
+        raise WorkbookError("invalid_workbook") from error
+    raise WorkbookError("no_headers")
+
+
 def _snapshot(path: Path, raw: bytes, signature: tuple[int, ...], preferred: str | tuple[str, str] | None) -> Snapshot:
     try:
         with ZipFile(BytesIO(raw)) as archive:
@@ -591,6 +720,8 @@ def _sheet_snapshot(path, signature, revision, reader, data) -> Snapshot:
 
 
 def companion_snapshots(snapshot: Snapshot) -> dict[str, Snapshot]:
+    if snapshot.bank_scope:
+        return {part.sheet.label: part for part in snapshot.related}
     if not any(is_companion(sheet.label) for sheet in snapshot.sheets):
         return {}
     raw, signature = _read_bytes(snapshot.path)
@@ -705,6 +836,8 @@ def update_workbook_batch(snapshot, edits, additions, backup, *, stage):
 
 
 def _edit_package(snapshot, edit, backup, *, stage=None):
+    if snapshot.bank_scope:
+        raise WorkbookError("bank_wrong_source")
     path = snapshot.path
     _check_excel_lock(path)
     raw, signature = _read_bytes(path)

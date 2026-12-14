@@ -83,8 +83,9 @@ class ProfileRecoveryDialog(OfficeDialog):
         self.content.addWidget(label(self.text("about"), "muted", True))
         self.content.addWidget(label(self.text("dpapi" if os.name == "nt" else "local"), "muted", True))
         self.include = QCheckBox(self.text("include"))
-        self.include.setEnabled(self.view is not None)
-        self.include.setChecked(self.view is not None)
+        workbook = self.view is not None and not self.view.snapshot.bank_scope
+        self.include.setEnabled(workbook)
+        self.include.setChecked(workbook)
         self.content.addWidget(self.include)
         create = button(self.text("make"), "primary")
         pick = button(self.text("pick"))

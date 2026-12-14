@@ -11,20 +11,23 @@ from PySide6.QtCore import (
     QVariantAnimation,
 )
 from PySide6.QtGui import QBrush, QColor, QLinearGradient, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QBoxLayout, QDialog, QFrame, QHeaderView, QScrollArea, QTableView, QToolTip, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QBoxLayout, QDialog, QFrame, QHeaderView, QScrollArea, QSizePolicy, QTableView, QToolTip, QVBoxLayout, QWidget,
+)
 
+from .dashboard_grid import DashboardGrid, Tile
 from .locale import PERSIAN_DIGITS, number, translate
 from .record_fields import date_from_text
 from .state import View
 from .theme import linear_fill
 from .visuals import artwork_width, draw_banner
-from .widgets import CardGrid, ComboBox, ElidedLabel, button, card, escaped_tooltip, fill_options, icon, label, row_layout
+from .widgets import ComboBox, ElidedLabel, button, card, escaped_tooltip, fill_options, icon, label, row_layout
 from .workbook import Column, group_key as _key
 
 
 COPY = {
     "title": ("داشبورد منابع انسانی", "Workforce dashboard"),
-    "intro": ("ترکیب نیروی انسانی و تغییرات ثبت‌شده در شیت فعال", "Workforce composition and activity recorded on the active sheet"),
+    "intro": ("ترکیب نیروی انسانی و تغییرات ثبت‌شده در بانک فعال", "Workforce composition and activity in the active bank"),
     "period": ("بازهٔ نمودار", "Chart period"),
     "days": ("{count} روز گذشته", "Last {count} days"),
     "total": ("تعداد کل نفرات", "Total personnel"),
@@ -523,21 +526,18 @@ class _Donut(_AnimatedChart):
         super().__init__(language, palette)
         self.total = 0
         self.segments = ()
-        self.setFixedHeight(143)
+        self.setMinimumHeight(100)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
     def set_counts(self, segments, total):
         if segments != self.segments or total != self.total:
             self.segments, self.total = segments, total
             self.animate()
 
-    def recolor(self, palette):
-        self.setFixedHeight(171 if palette.graphic else 143)
-        super().recolor(palette)
-
     def _bounds(self):
         styled = self.palette.graphic is not None
         stroke = 23 if styled else 14
-        extent = min(self.height() - 32, max(1, self.width() - stroke - 14))
+        extent = max(1, min(self.height() - 32, self.width() - stroke - 14))
         return QRectF((self.width() - extent) / 2, (self.height() - extent) / 2, extent, extent), stroke
 
     def mouseReleaseEvent(self, event):
@@ -604,7 +604,7 @@ class _DistributionComposition(QWidget):
         super().resizeEvent(event)
 
     def _orient(self):
-        side_by_side = self.allow_columns and self.width() >= 318
+        side_by_side = self.allow_columns and self.width() >= 250
         direction = QBoxLayout.Direction.RightToLeft if side_by_side else QBoxLayout.Direction.TopToBottom
         self.content.setDirection(direction)
 
@@ -641,6 +641,7 @@ class _DistributionModel(QAbstractTableModel):
 
 class _DistributionCard(QWidget):
     picked = Signal(str)
+    resize_requested = Signal(int)
 
     def __init__(self, language, palette, title, *, employment=False):
         super().__init__()
@@ -666,10 +667,10 @@ class _DistributionCard(QWidget):
         self.details.hide()
         heading.addWidget(self.title, 1)
         if not employment:
-            for delta, caption in ((-40, "−"), (40, "+")):
+            for delta, caption in ((-1, "−"), (1, "+")):
                 resize = button(caption)
                 resize.setFixedWidth(36)
-                resize.clicked.connect(lambda checked=False, step=delta: self.adjust_height(step))
+                resize.clicked.connect(lambda checked=False, step=delta: self.resize_requested.emit(step))
                 heading.addWidget(resize)
         heading.addWidget(self.details)
         body.addLayout(heading)
@@ -690,16 +691,6 @@ class _DistributionCard(QWidget):
         self.composition.hide()
         body.addWidget(self.composition, 1)
         self.recolor(palette)
-
-    def adjust_height(self, delta):
-        if not hasattr(self, "size_key"):
-            return
-        settings, key = self.size_key
-        height = min(600, max(240, settings.value(key, 320, int) + delta))
-        if delta:
-            settings.setValue(key, height)
-        self.setMinimumHeight(height)
-        self.donut.setFixedHeight(height - 155)
 
     def enable_selection(self, selected=None):
         if not self.interactive or selected != self.active:
@@ -821,6 +812,7 @@ class DashboardPage(QWidget):
     selection_cleared = Signal()
     open_selection = Signal()
     choose_layout = Signal()
+    board_changed = Signal(dict)
     meeting_requested = Signal()
     open_source = Signal()
     open_personnel = Signal()
@@ -853,19 +845,11 @@ class DashboardPage(QWidget):
         self.selector.setAccessibleName(self._t("period"))
         fill_options(self.selector, ((days, self._t("days", count=self._n(days))) for days, _ in _PERIODS))
 
-        self.metric_row = QWidget()
-        metrics = row_layout(11)
-        metrics.setContentsMargins(0, 0, 0, 0)
-        self.metric_row.setLayout(metrics)
         self.metrics = (
             _CountCard(language, self._t("total"), "people", "accent", 0),
             _CountCard(language, self._t("hire"), "plus", "good", 1),
             _CountCard(language, self._t("exit"), "departure", "warning", 2),
         )
-        for metric in self.metrics:
-            metrics.addWidget(metric, 1)
-        body.addWidget(self.metric_row)
-
         chart_bar = row_layout(12)
         chart_bar.addWidget(label(self._t("charts"), "sectionTitle", True), 1)
         self.chart_button = button(self._t("choose_charts"))
@@ -873,12 +857,24 @@ class DashboardPage(QWidget):
         self.chart_button.clicked.connect(self.choose_charts)
         chart_bar.addWidget(self.chart_button)
         self.layout_button = button(translate(language, "charts_layout"))
-        self.layout_button.clicked.connect(self.choose_layout)
+        self.layout_button.setCheckable(True)
+        self.layout_button.toggled.connect(self.edit_board)
         chart_bar.addWidget(self.layout_button)
+        self.preset_button = button(translate(language, "dashboard_chart_presets"))
+        self.preset_button.clicked.connect(self.choose_layout)
+        chart_bar.addWidget(self.preset_button)
         self.meeting_button = button(translate(language, "meeting"))
         self.meeting_button.clicked.connect(self.meeting_requested)
         chart_bar.addWidget(self.meeting_button)
         body.addLayout(chart_bar)
+        self.edit_strip, edit_panel = card()
+        edit_line = row_layout()
+        edit_line.addWidget(label(translate(language, "dashboard_grid_help"), "smallMuted", True), 1)
+        self.reset_board_button = button(translate(language, "dashboard_reset_board"))
+        edit_line.addWidget(self.reset_board_button)
+        edit_panel.addLayout(edit_line)
+        self.edit_strip.hide()
+        body.addWidget(self.edit_strip)
 
         self.selection_bar, selection_content = card()
         selection = row_layout(7)
@@ -897,8 +893,8 @@ class DashboardPage(QWidget):
         self.layout_order = ()
         self.wide_cards = frozenset()
 
-        charts = row_layout(12)
         trend_frame, trend_body = card()
+        self.trend_frame = trend_frame
         trend_header = row_layout()
         trend_header.addWidget(label(self._t("trend"), "sectionTitle", True), 1)
         trend_header.addWidget(self.selector)
@@ -921,16 +917,14 @@ class DashboardPage(QWidget):
         trend_body.addLayout(key_bar)
         self.trend_hint = label("", "smallMuted", True)
         trend_body.addWidget(self.trend_hint)
-        charts.addWidget(trend_frame, 7)
 
         self.employment = _DistributionCard(language, palette, self._t("statuses"), employment=True)
         self.employment.picked.connect(self._pick_employment)
-        charts.addWidget(self.employment, 4)
-        body.addLayout(charts, 1)
         self.chart_cards = {}
-        self.chart_grid = CardGrid()
-        self.chart_grid.hide()
-        body.addWidget(self.chart_grid)
+        self.board = DashboardGrid(language)
+        self.board.changed.connect(self.board_changed)
+        self.reset_board_button.clicked.connect(lambda: self.board.clear())
+        body.addWidget(self.board)
         self.chart_to_reveal = None
         self.selector.currentIndexChanged.connect(self._present_period)
         self.recolor(palette)
@@ -967,32 +961,42 @@ class DashboardPage(QWidget):
     def set_card_layout(self, order, wide):
         self.layout_order, self.wide_cards = tuple(order), frozenset(wide)
 
+    def edit_board(self, enabled):
+        self.edit_strip.setVisible(enabled)
+        self.layout_button.setText(translate(self.language, "dashboard_finish_board" if enabled else "charts_layout"))
+        self.board.set_editing(enabled)
+
     def _present_charts(self, charts, total):
         keys = {column.key for column, _ in charts}
         for key in self.chart_cards.keys() - keys:
-            panel = self.chart_cards.pop(key)
-            panel.hide()
-            panel.deleteLater()
-        ordered = []
+            self.chart_cards.pop(key)
+        rtl = self.language == "fa"
+        layout = {
+            "metric:" + str(index): (card, Tile((2 - index if rtl else index) * 4, 0, 4, 3), (3, 3))
+            for index, card in enumerate(self.metrics)
+        }
+        layout["trend"] = (self.trend_frame, Tile(5 if rtl else 0, 3, 7, 7), (5, 6))
+        layout["employment"] = (self.employment, Tile(0 if rtl else 7, 3, 5, 7), (4, 6))
         positions = {key: i for i, key in enumerate(self.layout_order)}
+        row, side = 10, 0
         for column, counts in sorted(charts, key=lambda item: positions.get(item[0].key, len(positions))):
             title = column.title(self.language)
+            tile_key = "field:" + column.key
             panel = self.chart_cards.get(column.key)
             if panel is None:
                 panel = self.chart_cards[column.key] = _DistributionCard(self.language, self.palette, title)
-                panel.setParent(self.chart_grid)
                 panel.picked.connect(lambda value, key=column.key: self.category_selected.emit(key, value))
-            if hasattr(self, "size_settings"):
-                settings, prefix = self.size_settings
-                panel.size_key = settings, prefix + column.key.encode().hex()
-                panel.adjust_height(0)
+                panel.resize_requested.connect(lambda amount, key=tile_key: self.board.adjust(key, 0, amount, resize=True))
             panel.present(counts, total, self._t("empty"), title=title)
             panel.enable_selection(self.selected_values.get(column.key))
-            ordered.append(panel)
-        self.chart_grid.show_cards(ordered, (self.chart_cards[key] for key in self.wide_cards if key in self.chart_cards))
-        self.chart_grid.setVisible(bool(ordered))
-        for panel in ordered:
-            panel.show()
+            if column.key in self.wide_cards:
+                row += 6 * side
+                layout[tile_key] = (panel, Tile(0, row, 12, 6), (4, 5))
+                row, side = row + 6, 0
+            else:
+                layout[tile_key] = (panel, Tile((1 - side if rtl else side) * 6, row, 6, 6), (4, 5))
+                row, side = (row + 6, 0) if side else (row, 1)
+        self.board.set_cards(layout)
         key = self.chart_to_reveal
         if key in keys:
             self.chart_to_reveal = None

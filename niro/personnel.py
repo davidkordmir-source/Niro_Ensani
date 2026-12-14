@@ -5,6 +5,7 @@ from io import BytesIO
 
 import xlsxwriter
 
+from .photos import is_photo
 from .workbook import normalize, read_workbook
 
 
@@ -14,7 +15,7 @@ def portraits(people, folder):
         names[normalize(person.name)].append(person)
     files = defaultdict(list)
     for path in Path(folder).iterdir():
-        if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}:
+        if path.is_file() and is_photo(path):
             files[normalize(path.stem)].append(path)
     matches, skipped = [], []
     for name, paths in files.items():

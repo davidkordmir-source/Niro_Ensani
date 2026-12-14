@@ -2,8 +2,7 @@
 
 from collections import Counter
 from decimal import Decimal, InvalidOperation
-from PySide6.QtCore import QBuffer, QIODevice
-from PySide6.QtGui import QImageReader, QPixmap
+from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QInputDialog
 from .personnel import portraits, consolidate, read_tables, workbook_bytes
 from .workbook import normalize, ID_LABELS
@@ -212,6 +211,7 @@ class OfficePage(QWidget):
             ("query", "search", window.open_phrase),
             ("access", "shield", window.open_access), ("audit", "reports", window.open_audit),
             ("document_search", "search", window.open_document_search),
+            ("bank_database", "excel", window.open_database),
             ("import_batch", "excel", window.open_import_batch),
             ("profile_recovery", "shield", window.open_profile_recovery),
         ]
@@ -220,6 +220,8 @@ class OfficePage(QWidget):
                    "document_search") if account.sees_sensitive else ("query",)
         if account.controls_source and account.writes_workbook:
             visible = (*visible, "import_batch")
+        if account.controls_source:
+            visible = (*visible, "bank_database")
         if can_backup(account):
             visible = (*visible, "profile_recovery")
         if account.manages_accounts:
@@ -250,7 +252,7 @@ class OfficePage(QWidget):
 
     def set_connected(self, enabled):
         for name, pair in self.actions.items():
-            pair[0].setEnabled(enabled or name in ("access", "audit", "document_search", "profile_recovery"))
+            pair[0].setEnabled(enabled or name in ("access", "audit", "document_search", "profile_recovery", "bank_database"))
 
     def set_reminders(self, count):
         self.notice.setText(self.window.t("next_deadlines", number=self.window.n(count)))
@@ -269,10 +271,14 @@ class DossierDialog(OfficeDialog):
     def __init__(self, window, selected=None):
         super().__init__(window, "dossiers")
         self.people = roster(self.view)
+        self.by_ref = {staff.ref: staff for staff in self.people}
         self.relative_token_counts = Counter(token for person in self.people for token in person.tokens)
         self.entries = ()
         self.person = ComboBox()
-        fill_options(self.person, ((item.ref, self.staff_label(item)) for item in self.people), selected)
+        initial = self.people[:300]
+        if selected in self.by_ref and self.by_ref[selected] not in initial:
+            initial = (self.by_ref[selected], *initial)
+        fill_options(self.person, ((item.ref, self.staff_label(item)) for item in initial), selected)
         self.person.setSizeAdjustPolicy(ComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.resize(1060, 740)
         header = QHBoxLayout()
@@ -292,14 +298,19 @@ class DossierDialog(OfficeDialog):
         find.clicked.connect(self.search_people)
         batch = button("پوشه عکس‌ها")
         batch.clicked.connect(lambda: self.import_photos())
-        individual = button("عکس فرد")
+        individual = button(self.t("photo_individual"))
         individual.clicked.connect(lambda: self.import_photos(True))
         for control in (batch, individual):
             control.setEnabled(self.account.edits)
         actions(controls, self.search, find, batch, individual)
         form_field(controls, self.t("pick_person"), self.person)
+        self.person_count = label("", "smallMuted", True)
+        controls.addWidget(self.person_count)
+        self.show_person_count(len(self.people))
         self.tasks_button = button(self.t("task_followups"))
         self.forms_button = button(self.t("word_forms"))
+        self.tasks_button.setEnabled(False)
+        self.forms_button.setEnabled(False)
         self.tasks_button.clicked.connect(self.open_tasks)
         self.forms_button.clicked.connect(self.open_forms)
         self.forms_button.setVisible(self.account.exports)
@@ -436,7 +447,7 @@ class DossierDialog(OfficeDialog):
                                                 subject=subject), self.changed)
 
     def selected(self):
-        return next((item for item in self.people if item.ref == self.person.currentData()), None)
+        return self.by_ref.get(self.person.currentData())
 
     def selection(self):
         item = self.timeline.chosen(self.entries)
@@ -515,15 +526,23 @@ class DossierDialog(OfficeDialog):
         query = normalize(self.search.text())
         matches = [(p.ref, self.staff_label(p)) for p in self.people
                    if query in normalize(self.staff_label(p))]
-        fill_options(self.person, matches)
+        fill_options(self.person, matches[:300], self.person.currentData())
+        self.show_person_count(len(matches))
         self.refresh()
+
+    def show_person_count(self, count):
+        self.person_count.setVisible(count > self.person.count())
+        self.person_count.setText(self.t("bank_person_results", count=self.num(count)))
 
     def import_photos(self, single=False):
         if not self.current() or not self.account.edits:
             return
         if single:
-            path, _ = QFileDialog.getOpenFileName(self, "عکس فرد", "", "*.jpg *.jpeg *.png *.webp")
-            if not path or not self.selected() or not self.selected().tokens:
+            from .photos import photo_extensions
+            patterns = " ".join("*" + suffix for suffix in sorted(photo_extensions()))
+            path, _ = QFileDialog.getOpenFileName(self, self.t("photo_individual"), "",
+                                                   self.t("photo_files", patterns=patterns))
+            if not path or not self.selected() or not self.relative_tokens(self.selected()):
                 return
             matches, skipped = [(self.selected(), Path(path))], []
         else:
@@ -538,27 +557,24 @@ class DossierDialog(OfficeDialog):
         today = iso_day(QDate.currentDate())
 
         def save():
+            from .photos import portrait_bytes
             saved = 0
             for person, path in matches:
-                reader = QImageReader(str(path))
-                reader.setAutoTransform(True)
-                image = reader.read()
-                if image.isNull():
+                pixels = portrait_bytes(path)
+                tokens = self.relative_tokens(person)
+                if pixels is None or not tokens:
                     skipped.append(path.name)
                     continue
-                buffer = QBuffer()
-                buffer.open(QIODevice.OpenModeFlag.WriteOnly)
-                if not image.scaled(320, 420, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation).save(buffer, "PNG"):
-                    skipped.append(path.name)
-                    continue
-                item = Entry("photo", person.tokens[0], today, {"file": path.name}, "portrait")
-                self.office.save(self.scope, (item,), self.actor, "dossier_saved",
-                                 attachment=bytes(buffer.data()), subjects={item.subject: self.staff_label(person)})
+                item = Entry("photo", tokens[0], today, {"file": path.name}, "portrait")
+                self.office.save(self.scope, (item,), self.actor, "dossier_saved", attachment=pixels,
+                                 subjects={item.subject: self.staff_label(person)})
                 saved += 1
             return saved
 
         def done(saved):
-            QMessageBox.information(self, "عکس‌ها", f"ثبت شد: {saved}    رد شد: {len(skipped)}")
+            QMessageBox.information(self, self.t("photo_individual"),
+                                    self.t("photo_results", saved=self.num(saved), skipped=self.num(len(skipped)))
+                                    + ("\n" + "\n".join(skipped[:5]) if skipped else ""))
             self.refresh()
 
         self.run(save, done)
@@ -846,7 +862,7 @@ class QualityDialog(OfficeDialog):
         merge.clicked.connect(self.merge_books)
         actions(self.content, preview, backup, merge)
         preview.setEnabled(self.account.writes_workbook)
-        backup.setEnabled(self.account.controls_source and self.account.exports)
+        backup.setEnabled(self.account.controls_source and self.account.exports and not self.view.snapshot.bank_scope)
         preview.clicked.connect(self.batch)
         backup.clicked.connect(self.backups)
         QTimer.singleShot(0, self.refresh)
@@ -934,7 +950,7 @@ class QualityDialog(OfficeDialog):
                 self.refresh()
 
     def backups(self):
-        if self.account.controls_source and self.account.exports:
+        if self.account.controls_source and self.account.exports and not self.view.snapshot.bank_scope:
             RecoveryDialog(self.window).exec()
 
 
@@ -943,7 +959,8 @@ class BatchDialog(OfficeDialog):
         super().__init__(window, "batch_edit")
         columns = self.view.snapshot.columns
         self.column = ComboBox()
-        fill_options(self.column, ((col.key, col.title(self.language)) for col in columns))
+        fill_options(self.column, ((col.key, col.title(self.language)) for col in columns
+                                  if not self.view.snapshot.bank_scope or not col.identity))
         form_field(self.content, self.t("value_name"), self.column)
         pair = row_layout()
         self.find = QLineEdit()
@@ -992,8 +1009,11 @@ class BatchDialog(OfficeDialog):
         column = self.column.currentData()
         edits = {row: {column: replacement} for row, before, replacement in self.pending}
         snapshot = self.view.snapshot
+        actor = self.actor
 
         def write():
+            if snapshot.bank_scope:
+                return self.window.bank.bulk_edit(snapshot.revision, edits, actor)
             if not self.account.deletes:
                 position = next(index for index, field in enumerate(snapshot.columns) if field.key == column)
                 for row in snapshot.rows:
@@ -1028,8 +1048,8 @@ class BatchDialog(OfficeDialog):
                     changes.extend(row_changes(columns, original[row.number], row.values, row.number, names=names))
             return details(changes, location="scope_excel", note=message("audit_written_rows", count=len(edits)))
 
-        self.window._run_write(self.window.with_audit(write, "batch_saved", self.view, log),
-                               saved, failed, expected=self.view)
+        work = write if snapshot.bank_scope else self.window.with_audit(write, "batch_saved", self.view, log)
+        self.window._run_write(work, saved, failed, expected=self.view)
 
 
 class RecoveryDialog(OfficeDialog):

@@ -1,16 +1,16 @@
 """Review workbook mappings and changes before an atomic import."""
 
-from collections import Counter
+from collections import Counter, deque
 from pathlib import Path
 
 from PySide6.QtCore import QAbstractTableModel, QItemSelectionModel, QModelIndex, Qt
-from PySide6.QtWidgets import QFileDialog, QTableView
+from PySide6.QtWidgets import QCheckBox, QFileDialog, QTableView
 
 from .audit import details
 from .import_batch import ImportBatches, allowed_mapping, plan_import, suggest_mapping
 from .office_ui import OfficeDialog, RowsTable, actions, confirm, form_field, popup
 from .widgets import ComboBox, button, escaped_tooltip, fill_options, label
-from .workbook import read_workbook
+from .workbook import WorkbookError, read_import_workbook, read_workbook
 
 
 _COPY = {
@@ -74,12 +74,14 @@ class _ReviewModel(QAbstractTableModel):
         super().__init__(parent)
         self.dialog = parent
         self.rows = ()
+        self.counts = Counter()
         self.selected = set()
         self.headings = tuple(parent.text(key) for key in ("pick", "incoming", "target", "identity", "decision"))
 
     def replace(self, rows):
         self.beginResetModel()
         self.rows = tuple(rows)
+        self.counts = Counter(row.status for row in self.rows)
         self.selected.clear()
         self.endResetModel()
         self.dialog.update_selection()
@@ -138,18 +140,33 @@ class _ReviewModel(QAbstractTableModel):
 
 
 class ImportBatchDialog(OfficeDialog):
-    def __init__(self, window):
+    def __init__(self, window, *, database=False):
         super().__init__(window, "batch_edit", (1000, 760))
+        self.database = database
         self.setWindowTitle(self.text("title"))
-        self.batches = ImportBatches(window.store)
+        self.batches = None if database else ImportBatches(window.store)
         self.source = None
         self.mapping = {}
         self.plan = None
+        self.incoming_files = deque()
+        if database:
+            self.open_bank_button = button(self.t("bank_open"))
+            self.open_bank_button.clicked.connect(self.open_bank)
+            self.create_bank_button = button(self.t("bank_create"))
+            self.create_bank_button.clicked.connect(self.create_bank)
+            self.migrate_button = button(self.t("bank_migrate"))
+            self.migrate_button.clicked.connect(self.migrate_bank)
+            self.excel_button = button(self.t("bank_direct_excel"))
+            self.excel_button.clicked.connect(self.open_excel)
+            actions(self.content, self.open_bank_button, self.create_bank_button, self.migrate_button, self.excel_button)
         self.content.addWidget(label(self.text("hint"), "muted", True))
         self.file_button = button(self.text("file"))
         self.file_button.clicked.connect(self.choose_source)
         self.file_label = label("")
-        actions(self.content, self.file_button, self.file_label)
+        self.next_file_button = button(self.t("bank_next_file"))
+        self.next_file_button.setVisible(database)
+        self.next_file_button.clicked.connect(self.next_file)
+        actions(self.content, self.file_button, self.next_file_button, self.file_label)
         self.sheets = ComboBox()
         self.sheets.setEnabled(False)
         self.sheets.activated.connect(self.select_sheet)
@@ -160,6 +177,11 @@ class ImportBatchDialog(OfficeDialog):
         self.preview_button.clicked.connect(self.preview)
         self.mapped_label = label("")
         actions(self.content, self.mapping_button, self.preview_button, self.mapped_label)
+        self.allow_unidentified = QCheckBox(self.t("bank_allow_unidentified"))
+        self.allow_unidentified.setVisible(database)
+        self.allow_unidentified.setToolTip(self.t("bank_unidentified_hint"))
+        self.allow_unidentified.toggled.connect(self.clear_preview)
+        self.content.addWidget(self.allow_unidentified)
 
         self.summary = label("", "chip", True)
         self.content.addWidget(self.summary)
@@ -192,11 +214,14 @@ class ImportBatchDialog(OfficeDialog):
         self.update_undo()
 
     def text(self, key, **values):
+        if self.database and key in ("title", "hint", "apply_confirm", "undo_confirm", "saved", "undo_hint", "target"):
+            return self.t("bank_import_" + key, **values)
         return _COPY[key][self.language == "en"].format(**values)
 
     def can_import(self):
         account = self.window.account
-        return self.view is not None and account.controls_source and account.writes_workbook
+        return (self.database or self.view is not None and not self.view.snapshot.bank_scope
+                ) and account.controls_source and account.writes_workbook
 
     def update_source(self):
         enabled = self.source is not None and self.can_import()
@@ -204,27 +229,37 @@ class ImportBatchDialog(OfficeDialog):
         self.mapping_button.setEnabled(enabled)
         self.preview_button.setEnabled(enabled and bool(self.mapping))
         self.file_button.setEnabled(self.can_import())
-        self.mapped_label.setText(self.text("mapped", count=self.num(len(self.mapping))) if enabled else "")
+        self.next_file_button.setEnabled(bool(self.database and self.incoming_files and self.can_import()))
+        if self.database:
+            exists = self.window.bank.exists()
+            self.open_bank_button.setEnabled(exists and self.window.account.controls_source)
+            self.create_bank_button.setEnabled(not exists and self.can_import())
+            self.migrate_button.setEnabled(not exists and self.can_import() and self.view is not None
+                                           and not self.view.snapshot.bank_scope)
+        self.mapped_label.setText(self.text("mapped", count=self.num(sum(bool(value) for value in self.mapping.values())))
+                                  if enabled else "")
         self.clear_preview()
 
     def update_selection(self):
         count = len(self.review_model.selected)
         self.commit_button.setEnabled(bool(count and self.can_import()))
         self.clear_button.setEnabled(bool(count))
-        self.select_all_button.setEnabled(any(row.actionable for row in self.review_model.rows))
+        self.select_all_button.setEnabled(bool(self.review_model.counts["add"] + self.review_model.counts["edit"]))
         self.selection_caption()
 
     def selection_caption(self):
         if self.plan is not None:
-            counts = Counter(row.status for row in self.plan.rows)
+            counts = self.review_model.counts
             summary = self.text("choices", **{key: self.num(counts[key]) for key in ("add", "edit", "conflict", "unchanged")})
             self.summary.setText(summary + "  •  " + self.text("selection", count=self.num(len(self.review_model.selected))))
         else:
             self.summary.clear()
 
     def update_undo(self):
-        self.undo_button.setEnabled(bool(self.can_import() and self.window.account.deletes
-                                         and self.batches.available(self.view.snapshot)))
+        available = self.can_import() and self.window.account.deletes
+        if available:
+            available = self.window.bank.can_undo() if self.database else self.batches.available(self.view.snapshot)
+        self.undo_button.setEnabled(bool(available))
 
     def clear_preview(self):
         self.plan = None
@@ -233,27 +268,75 @@ class ImportBatchDialog(OfficeDialog):
         self.row_message.clear()
 
     def choose_source(self):
+        if self.database:
+            items, _ = QFileDialog.getOpenFileNames(self, self.text("file"), "", "Excel (*.xlsx *.xlsm *.xls)")
+            if items:
+                self.incoming_files = deque(map(Path, items))
+                self.next_file()
+            return
         path, _ = QFileDialog.getOpenFileName(self, self.text("file"), "", "Excel (*.xlsx)")
         if path:
             self.load_source(Path(path))
 
+    def next_file(self):
+        if self.incoming_files and not self.busy:
+            self.load_source(self.incoming_files.popleft())
+
+    def open_bank(self):
+        if self.database and self.window.account.controls_source and not self.busy:
+            self.accept()
+            self.window.load_bank()
+
+    def open_excel(self):
+        if self.database and self.window.account.controls_source and not self.busy:
+            self.accept()
+            self.window.choose_excel_file()
+
+    def create_bank(self):
+        if self.database and self.can_import() and not self.busy and not self.window.bank.exists():
+            actor = self.actor
+            self.write(lambda: self.window.bank.create_empty(actor), "bank_created", self.t("bank_created"))
+
+    def migrate_bank(self):
+        if not (self.database and self.can_import() and self.current() and self.view is not None
+                and not self.view.snapshot.bank_scope and not self.window.bank.exists() and not self.busy):
+            return
+        if confirm(self, self.t("bank_migrate"), self.t("bank_migrate_confirm")):
+            from .office import roster
+            from .workbook import companion_snapshots, stamp
+
+            view, actor = self.window.source_view, self.actor
+
+            def migrate():
+                if stamp(view.snapshot.path) != view.snapshot.stamp:
+                    raise WorkbookError("source_changed")
+                return self.window.bank.migrate(view, roster(view), companion_snapshots(view.snapshot), actor)
+
+            self.write(migrate, "bank_migrated", self.t("bank_migrated"))
+
     def load_source(self, path, sheet=None):
         if self.busy or not self.can_import() or not self.current():
             return
-        if Path(path).resolve() == self.view.snapshot.path.resolve():
+        if not self.database and Path(path).resolve() == self.view.snapshot.path.resolve():
             self.message(self.text("same"))
             return
-        self.clear_preview()
+        self.source = None
+        self.mapping = {}
+        self.file_label.setText(Path(path).name)
+        self.update_source()
+
         def loaded(source):
             self.source = source
             self.file_label.setText(source.path.name)
             fill_options(self.sheets, (((item.key, item.label), item.label) for item in source.sheets),
                          (source.sheet.key, source.sheet.label))
-            self.mapping = suggest_mapping(self.view.snapshot.columns, source.columns)
+            self.mapping = (self.window.bank.mapping(source) if self.database
+                            else suggest_mapping(self.view.snapshot.columns, source.columns))
             self.update_source()
             if not source.columns or not source.rows:
                 self.message(self.text("empty"))
-        self.run(lambda: read_workbook(Path(path), preferred=sheet), loaded)
+        read = read_import_workbook if self.database else read_workbook
+        self.run(lambda: read(Path(path), preferred=sheet), loaded)
 
     def select_sheet(self):
         if self.source and self.sheets.currentData() != (self.source.sheet.key, self.source.sheet.label):
@@ -261,6 +344,9 @@ class ImportBatchDialog(OfficeDialog):
 
     def map_columns(self):
         if not self.source or not self.can_import() or not self.current():
+            return
+        if self.database:
+            self.map_bank_columns()
             return
         dialog, layout = popup(self, self.text("map"), 720, 620)
         layout.addWidget(label(self.text("column_hint"), "muted", True))
@@ -295,11 +381,55 @@ class ImportBatchDialog(OfficeDialog):
         if dialog.exec():
             self.update_source()
 
+    def map_bank_columns(self):
+        from .bank import NEW_COLUMN
+
+        dialog, layout = popup(self, self.text("map"), 760, 630)
+        layout.addWidget(label(self.t("bank_mapping_help"), "muted", True))
+        table = RowsTable((self.t("value_name"), self.t("bank_mapping_target")))
+        table.horizontalHeader().setDefaultSectionSize(225)
+        source = self.source.columns
+        table.replace((col.title(self.language), "") for col in source)
+        destination = self.window.bank.header()[1]
+        fields = {}
+        for row, col in enumerate(source):
+            combo = ComboBox()
+            options = [("", self.text("skip")), (NEW_COLUMN, self.t("bank_new_column"))]
+            options.extend((item.key, item.title(self.language)) for item in destination if allowed_mapping(item, col))
+            fill_options(combo, options, self.mapping.get(col.key))
+            table.setIndexWidget(table.model().index(row, 1), combo)
+            fields[col.key] = combo
+        layout.addWidget(table, 1)
+        notice = label("", "warning", True)
+        layout.addWidget(notice)
+        save = button(self.t("save"), "primary")
+        cancel = button(self.t("cancel"))
+        actions(layout, save, cancel)
+        cancel.clicked.connect(dialog.reject)
+
+        def finish():
+            mapped = {name: combo.currentData() for name, combo in fields.items()}
+            targets = [key for key in mapped.values() if key and key != NEW_COLUMN]
+            if len(set(targets)) != len(targets):
+                notice.setText(self.t("bank_mapping_invalid"))
+                return
+            self.mapping = mapped
+            dialog.accept()
+
+        save.clicked.connect(finish)
+        if dialog.exec():
+            self.update_source()
+
     def preview(self):
         if not self.source or not self.can_import() or not self.current() or self.busy:
             return
         self.clear_preview()
-        view, source, mapping = self.window.source_view or self.view, self.source, self.mapping.copy()
+        source, mapping = self.source, self.mapping.copy()
+        if self.database:
+            allow = self.allow_unidentified.isChecked()
+            self.run(lambda: self.window.bank.plan(source, mapping, allow_unidentified=allow), self.present)
+            return
+        view = self.window.source_view or self.view
         if not any(col.identity and col.key in mapping for col in view.snapshot.columns):
             self.message(self.text("bad_mapping"))
             return
@@ -324,7 +454,8 @@ class ImportBatchDialog(OfficeDialog):
             self.row_message.clear()
             return
         row = self.review_model.rows[selection[0].row()]
-        titles = {col.key: col.title(self.language) for col in self.view.snapshot.columns}
+        columns = self.plan.columns if self.database else self.view.snapshot.columns
+        titles = {col.key: col.title(self.language) for col in columns}
         self.row_message.setText(self.text(row.reason) if row.reason else "")
         self.detail_table.replace((titles[cell.key], cell.before, cell.after, self.text(cell.reason or "change"))
                                   for cell in row.changes)
@@ -338,7 +469,7 @@ class ImportBatchDialog(OfficeDialog):
             self.view = self.window.view
             self.busy = False
             self.setEnabled(True)
-            self.clear_preview()
+            self.update_source()
             self.update_undo()
             self.message(caption)
 
@@ -347,17 +478,23 @@ class ImportBatchDialog(OfficeDialog):
             self.setEnabled(True)
             self.message(message)
 
-        log = details(changes, location="scope_excel")
-        self.window._run_write(self.window.with_audit(work, event, self.view, log), saved, failed, expected=self.view)
+        if not self.database:
+            log = details(changes, location="scope_excel")
+            work = self.window.with_audit(work, event, self.view, log)
+        self.window._run_write(work, saved, failed, expected=self.view)
 
     def commit(self):
         selection = self.review_model.selected.copy()
         if not self.plan or not selection or self.busy or not self.can_import() or not self.current():
             return
-        if not confirm(self, self.text("title"), self.text("apply_confirm", count=self.num(len(selection)),
-                                                          name=self.view.snapshot.path.name)):
+        name = self.t("bank_database") if self.database else self.view.snapshot.path.name
+        if not confirm(self, self.text("title"), self.text("apply_confirm", count=self.num(len(selection)), name=name)):
             return
         plan = self.plan
+        if self.database:
+            actor = self.actor
+            self.write(lambda: self.window.bank.apply(plan, selection, actor), "bank_import_saved", self.text("saved"))
+            return
         titles = {col.key: col.label for col in self.view.snapshot.columns}
         changes = [((" / ".join(row.identifiers)), titles[cell.key], cell.before, cell.after)
                    for row in plan.rows if row.number in selection for cell in row.changes if cell.allowed]
@@ -365,8 +502,14 @@ class ImportBatchDialog(OfficeDialog):
                    "import_batch_saved", self.text("saved"), changes)
 
     def undo(self):
-        if (self.busy or not self.can_import() or not self.window.account.deletes
-                or not self.current() or not self.batches.available(self.view.snapshot)):
+        if self.busy or not self.can_import() or not self.window.account.deletes or not self.current():
+            return
+        if self.database:
+            if self.window.bank.can_undo() and confirm(self, self.text("undo"), self.text("undo_confirm")):
+                revision, actor = self.window.bank.header()[0], self.actor
+                self.write(lambda: self.window.bank.undo(revision, actor), "bank_import_undone", self.text("undone"))
+            return
+        if not self.batches.available(self.view.snapshot):
             return
         snapshot = self.view.snapshot
         if confirm(self, self.text("undo"), self.text("undo_confirm", name=snapshot.path.name)):

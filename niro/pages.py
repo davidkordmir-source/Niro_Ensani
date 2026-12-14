@@ -527,6 +527,7 @@ class _GraphicGallery(QWidget):
 
 class SettingsPage(QWidget):
     connect_source = Signal()
+    open_database = Signal()
     create_template = Signal()
     sheet_changed = Signal()
     appearance_changed = Signal()
@@ -569,6 +570,9 @@ class SettingsPage(QWidget):
         workbook.addWidget(connect, 0, Qt.AlignmentFlag.AlignBottom)
         workbook.addWidget(blank, 0, Qt.AlignmentFlag.AlignBottom)
         panel.addLayout(workbook)
+        self.database_button = button(self.t("bank_database"), "primary")
+        self.database_button.clicked.connect(self.open_database)
+        panel.addWidget(self.database_button, 0, Qt.AlignmentFlag.AlignLeading)
         appearance, panel = card()
         panel.addWidget(label(self.t("appearance"), "sectionTitle"))
         first = row_layout()
@@ -691,6 +695,13 @@ class SettingsPage(QWidget):
             self.local_state.clear()
             return
         snapshot = view.snapshot
+        if snapshot.bank_scope:
+            self.path.setText(self.t("bank_database"))
+            fill_options(self.sheet, ((snapshot.sheet.key, self.t("bank_database")),), snapshot.sheet.key)
+            self.sheet.setEnabled(False)
+            self.local_state.setText(self.t("bank_database_lead"))
+            self.backup_button.setEnabled(False)
+            return
         self.path.setText(str(snapshot.path))
         roster_sheets = [(sheet.key, sheet.label) for sheet in snapshot.sheets if not is_companion(sheet.label)]
         self.sheet.setEnabled(bool(roster_sheets))

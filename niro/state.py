@@ -68,7 +68,7 @@ def _path_key(path: Path) -> str:
 
 
 def namespace(snapshot: Snapshot) -> str:
-    return sha256((_path_key(snapshot.path) + "\n" + snapshot.sheet.key).encode()).hexdigest()
+    return snapshot.bank_scope or sha256((_path_key(snapshot.path) + "\n" + snapshot.sheet.key).encode()).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)

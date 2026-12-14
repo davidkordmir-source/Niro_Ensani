@@ -21,6 +21,7 @@ from . import __version__
 from .access import Access, Account, visible_view
 from .access_ui import AccountsDialog, AuditDialog, PasswordDialog
 from .attendance_page import AttendanceDialog, AttendancePage
+from .bank import PersonnelBank
 from .audit import column_names, details, field_changes, message, reset_changes, row_changes
 from .birthdays import RELATIVE_KIND, birthday_notices
 from .catalog import distinct_values, report_filename
@@ -103,6 +104,7 @@ class Window(QMainWindow):
                  watch_interval=950, *, account=None, access=None):
         super().__init__()
         self.store = store
+        self.bank = PersonnelBank(store)
         self.access = access if access else Access(store)
         self.account = account if account else Account()
         self.office_store = OfficeStore(store)
@@ -117,7 +119,10 @@ class Window(QMainWindow):
         self.font_key = settings.value("font", "vazir", str)
         self.font_key = self.font_key if self.font_key in FONT_NAMES else "vazir"
         self.display_name = settings.value("name", "", str)
-        self.source_path = initial_file or (Path(value) if (value := settings.value("workbook", "", str)) else None)
+        self.database_active = bool(initial_file is None and settings.value("bank/source", "", str) == "database"
+                                    and self.bank.exists())
+        self.source_path = (store.path if self.database_active else
+                            initial_file or (Path(value) if (value := settings.value("workbook", "", str)) else None))
         self.preferred_sheet = None if initial_file else (
             settings.value("worksheet", "", str), settings.value("worksheetName", "", str))
         self.view = None
@@ -277,6 +282,7 @@ class Window(QMainWindow):
 
         self.dashboard.choose_charts.connect(self._configure_dashboard_charts)
         self.dashboard.choose_layout.connect(self._configure_layout)
+        self.dashboard.board_changed.connect(self._save_board)
         self.dashboard.category_selected.connect(self._select_chart_category)
         self.dashboard.selection_cleared.connect(self._clear_chart_selection)
         self.dashboard.open_selection.connect(self._open_chart_results)
@@ -302,7 +308,8 @@ class Window(QMainWindow):
         self.reports.export_requested.connect(self.export_report)
         self.reports.preview_requested.connect(self.preview_report)
         self.reports.set_preview_busy(self.preview_busy or self.desktop_tools.active("report"))
-        self.options.connect_source.connect(self.choose_file)
+        self.options.connect_source.connect(self.choose_excel_file)
+        self.options.open_database.connect(self.open_database)
         self.options.create_template.connect(self.create_file)
         self.options.sheet_changed.connect(self.choose_sheet)
         self.options.appearance_changed.connect(self.update_appearance)
@@ -341,7 +348,8 @@ class Window(QMainWindow):
         commands = [(self.t(key), page_icons.get(key, key), lambda page=key: self.set_page(page))
                     for key in self.nav]
         if self.account.controls_source:
-            commands.append((self.link_button.text(), "excel", self.choose_file))
+            commands.append((self.t("bank_database"), "excel", self.open_database))
+            commands.append((self.t("open_source"), "excel", self.choose_excel_file))
         if self.view and self.account.edits and self.view.snapshot.columns:
             commands.append((self.t("add"), "plus", self._quick_add))
         if self.view and self.view.snapshot.columns:
@@ -461,18 +469,23 @@ class Window(QMainWindow):
         self.dot.setStyleSheet(f"color:{color}; font-size: 11px;")
         snapshot = self.view.snapshot if self.view else None
         source_path = snapshot.path if snapshot else self.source_path
-        self.source_file.setText(source_path.name if source_path else "")
-        self.link_button.setText(self.t("change_source" if source_path else "open_source"))
+        managed = bool(snapshot.bank_scope) if snapshot else self.database_active
+        source_name = self.t("bank_database") if managed else source_path.name if source_path else ""
+        self.source_file.setText(source_name)
+        self.link_button.setText(self.t("bank_database" if managed or not source_path else "change_source"))
         self.dashboard.connection(snapshot is not None, self.account.controls_source)
+        if snapshot is None and not source_path:
+            self.dashboard.hero_action.setText(self.t("bank_database"))
         hint = self.t("source_stage")
         if snapshot:
             when = self.last_read.strftime("%H:%M:%S") if self.last_read else ""
             if self.language == "fa":
                 from .locale import PERSIAN_DIGITS
                 when = when.translate(PERSIAN_DIGITS)
-            sheet = snapshot.sheet.label
+            sheet = self.t("bank_database") if managed else snapshot.sheet.label
             hint = sheet + "   ·   " + self.t("source_updated", time=when)
-        self.people.set_source(source_path.stem if source_path else self.t("source_intro"), hint, self.t(self.status))
+        title = self.t("bank_database") if managed else source_path.stem if source_path else self.t("source_intro")
+        self.people.set_source(title, hint, self.t(self.status))
 
     def _draw_layout(self):
         cols = self.view.snapshot.columns if self.view else ()
@@ -518,9 +531,12 @@ class Window(QMainWindow):
         self.directory_rules = tuple(item for item in self.directory_rules if item.key in valid)
         self.source_path = snapshot.path
         self.preferred_sheet = snapshot.sheet.key, snapshot.sheet.label
-        self.settings.setValue("workbook", str(snapshot.path))
-        self.settings.setValue("worksheet", snapshot.sheet.key)
-        self.settings.setValue("worksheetName", snapshot.sheet.label)
+        self.database_active = bool(snapshot.bank_scope)
+        self.settings.setValue("bank/source", "database" if self.database_active else "excel")
+        if not self.database_active:
+            self.settings.setValue("workbook", str(snapshot.path))
+            self.settings.setValue("worksheet", snapshot.sheet.key)
+            self.settings.setValue("worksheetName", snapshot.sheet.label)
         if reading:
             self.last_read = datetime.now()
             self.problem = ""
@@ -547,8 +563,7 @@ class Window(QMainWindow):
         self.reports.set_distinct_values(self.catalog)
         current, _ = self._layouts(self.view)
         self.dashboard.set_card_layout(current.get("order", ()), current.get("wide", ()))
-        if self.view:
-            self.dashboard.size_settings = self.settings, self._dashboard_key(self.view) + "/height/"
+        self.dashboard.board.set_saved(self._board_settings())
         self.dashboard.set_summary(self.summary)
         self._show_chart_selection()
         self.people.extra_filters.setVisible(bool(self.directory_rules))
@@ -625,6 +640,20 @@ class Window(QMainWindow):
     def _dashboard_key(self, view):
         return "dashboard/columns/" + namespace(view.snapshot) + self._session_suffix()
 
+    def _board_key(self):
+        suffix = namespace(self.view.snapshot) if self.view else "default"
+        return "dashboard/board/" + suffix + self._session_suffix()
+
+    def _board_settings(self):
+        try:
+            saved = json.loads(self.settings.value(self._board_key(), "{}", str))
+        except ValueError:
+            return {}
+        return saved if isinstance(saved, dict) else {}
+
+    def _save_board(self, positions):
+        self.settings.setValue(self._board_key(), json.dumps(positions, ensure_ascii=False))
+
     def _layouts(self, view):
         if not view:
             return {}, {}
@@ -656,6 +685,7 @@ class Window(QMainWindow):
         key = "dashboard/layouts/" + namespace(view.snapshot) + self._session_suffix()
         self.settings.setValue(key, json.dumps({"current": config, "presets": layouts}, ensure_ascii=False))
         self.settings.setValue(self._dashboard_key(view), json.dumps(config["order"], ensure_ascii=False))
+        self.dashboard.board.clear(chart_only=True)
         self._clear_chart_selection()
         self._update_metadata()
 
@@ -727,6 +757,7 @@ class Window(QMainWindow):
         connect, blank = self.options.source_actions
         connect.setEnabled(account.controls_source)
         blank.setEnabled(account.controls_source and account.writes_workbook)
+        self.options.database_button.setVisible(account.controls_source)
         if not account.controls_source:
             self.options.sheet.setEnabled(False)
         if not (account.controls_source and account.exports):
@@ -736,7 +767,8 @@ class Window(QMainWindow):
         if not account.writes_workbook:
             self.analytics.create_button.setEnabled(False)
         self.attendance.set_permissions(account.writes_workbook and sensitive)
-        self.dashboard.layout_button.setEnabled(available)
+        self.dashboard.layout_button.setEnabled(True)
+        self.dashboard.preset_button.setEnabled(available)
         self.dashboard.meeting_button.setEnabled(available and self.account.exports and not self.export_busy)
         self.office_page.set_connected(available)
         self.office_page.set_reminders(self.reminder_count)
@@ -861,7 +893,33 @@ class Window(QMainWindow):
     def open_import_batch(self):
         if self.view and self.account.controls_source and self.account.writes_workbook:
             from .import_batch_ui import ImportBatchDialog
-            ImportBatchDialog(self).exec()
+            ImportBatchDialog(self, database=self.database_active).exec()
+
+    def open_database(self):
+        if self.account.controls_source and not self.closing:
+            from .import_batch_ui import ImportBatchDialog
+            ImportBatchDialog(self, database=True).exec()
+
+    def load_bank(self):
+        if self.closing or self.sync_busy or self.write_busy:
+            return
+        self.sync_busy = True
+        self.status = "loading"
+        self._draw_source()
+
+        def loaded(view, error):
+            self.sync_busy = False
+            if self.closing:
+                return
+            if error:
+                self.status = "sync_problem" if self.source_path else "disconnected"
+                self.problem = self._reason(error)
+                self._draw_source()
+                self.notify(self.problem, False)
+            else:
+                self._apply(view)
+
+        self.bus.submit(self.bank.view, loaded)
 
     def open_profile_recovery(self):
         from .recovery import can_backup
@@ -1064,8 +1122,11 @@ class Window(QMainWindow):
         if data is None or data.profiles is not None or not self.account.writes_workbook or not self.account.sees_sensitive:
             return
         snapshot = data.view.snapshot
+        actor = self.actor()
 
         def write():
+            if snapshot.bank_scope:
+                return prepare_profile(data, None, bank=self.bank, actor=actor)
             new = prepare_profile(data, lambda payload: self.store.backup(snapshot.path, payload))
             return self.store.view(new)
 
@@ -1085,10 +1146,14 @@ class Window(QMainWindow):
         if operation != "add" and event is None:
             return
         path = data.view.snapshot.path
+        actor = self.actor()
         t = lambda key: insight_text(self.language, key)
 
         def write(request, delete=False):
             person, day, session, status = request
+            if data.view.snapshot.bank_scope:
+                return save_attendance(data, person, day, session, status, event.row if event else None, delete,
+                                       None, bank=self.bank, actor=actor)
             updated = save_attendance(data, person, day, session, status, event.row if event else None, delete,
                                       lambda payload: self.store.backup(path, payload))
             return self.store.view(updated)
@@ -1207,6 +1272,10 @@ class Window(QMainWindow):
             self.schedule_reminders()
         if not self.source_path or self.sync_busy or self.write_busy:
             return
+        if self.database_active:
+            if self.view is None and self.status != "sync_problem":
+                self.load_bank()
+            return
         active = self.view.snapshot if self.view else None
         self._load(self.source_path, self.preferred_sheet, active)
 
@@ -1250,6 +1319,12 @@ class Window(QMainWindow):
         self.bus.submit(load, done)
 
     def choose_file(self):
+        if self.database_active or not self.source_path:
+            self.open_database()
+        else:
+            self.choose_excel_file()
+
+    def choose_excel_file(self):
         if self.account.controls_source:
             self._connection_wizard("open")
 
@@ -1307,7 +1382,7 @@ class Window(QMainWindow):
                         lambda _: self._load(path, manual=True))
 
     def choose_sheet(self):
-        if not self.account.controls_source:
+        if self.database_active or not self.account.controls_source:
             return
         selected = self.options.sheet.currentData()
         chosen = selected, self.options.sheet.currentText()
@@ -1368,12 +1443,14 @@ class Window(QMainWindow):
         if operation != "add" and (not record or not any(item is record for item in view.records)):
             return
         raw = self.source_view
+        managed = bool(view.snapshot.bank_scope)
         source = next((item for item in raw.records if item.token == record.token), None) if record else None
         if record and source is None:
             return
         choices = {key: self.catalog.get(key, ()) for key in self._combo_keys(view)}
         dialog = RecordDialog(self, self.language, view.snapshot.columns, record, operation,
-                              choices=choices, palette=self.colors, workbook_write=self.account.writes_workbook)
+                              choices=choices, palette=self.colors, workbook_write=self.account.writes_workbook and not managed,
+                              database=managed)
         self.record_dialog = dialog
 
         def close_dialog():
@@ -1392,11 +1469,15 @@ class Window(QMainWindow):
                 return
 
             def finished(new_view):
-                self._apply(new_view, reading=target == "excel")
-                self.notify(self.t("saved_excel" if target == "excel" else "saved_local"))
+                self._apply(new_view, reading=target == "excel" or managed)
+                self.notify(self.t("bank_saved" if managed else "saved_excel" if target == "excel" else "saved_local"))
                 dialog.accept()
 
-            if target == "local":
+            if managed:
+                actor = self.actor()
+                number = source.source.number if source else None
+                work = lambda: self.bank.change(raw.snapshot, operation, number, values, actor)
+            elif target == "local":
                 actor = self.actor()
                 work = lambda: self.store.change(raw, operation, source, values, actor=actor)
             else:
@@ -1479,7 +1560,7 @@ class Window(QMainWindow):
                             lambda view: self._apply(view, False), expected=self.view)
 
     def reset_local(self):
-        if not self.view or not (self.account.controls_source and self.account.deletes):
+        if not self.view or self.database_active or not (self.account.controls_source and self.account.deletes):
             return
         box = QMessageBox(QMessageBox.Icon.Question, self.t("reset_local"), self.t("reset_question"), parent=self)
         confirm = box.addButton(self.t("reset_local"), QMessageBox.ButtonRole.AcceptRole)
@@ -1518,7 +1599,7 @@ class Window(QMainWindow):
         return True
 
     def copy_backup(self):
-        if not self.view or not (self.account.controls_source and self.account.exports):
+        if not self.view or self.database_active or not (self.account.controls_source and self.account.exports):
             return
         path = self.view.snapshot.path
         choice, _ = QFileDialog.getSaveFileName(self, self.t("backup"), f"{path.stem}-recovery.xlsx", "Excel (*.xlsx)")

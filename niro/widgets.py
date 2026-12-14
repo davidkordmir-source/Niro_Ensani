@@ -632,13 +632,15 @@ class ColumnsDialog(QDialog):
 class RecordDialog(QDialog):
     submitted = Signal(object)
 
-    def __init__(self, parent, language, columns, record, operation, choices=None, *, palette=None, workbook_write=True):
+    def __init__(self, parent, language, columns, record, operation, choices=None, *, palette=None,
+                 workbook_write=True, database=False):
         from .record_fields import DEFAULT_COMBO_COLUMNS, DateField, catalog_values, is_date_column
         from .workbook import label_key
 
         super().__init__(parent)
         self.t = lambda key: translate(language, key)
         self.operation = operation
+        self.database = database
         self.record = record
         self.editors = {}
         self.original = {}
@@ -707,7 +709,7 @@ class RecordDialog(QDialog):
             scroll.setWidget(content)
             layout.addWidget(scroll, 1)
         self.scope = ComboBox()
-        choices = [("local", self.t("scope_local"))]
+        choices = [("local", self.t("bank_database" if database else "scope_local"))]
         if workbook_write and (operation != "delete" or record and record.source):
             choices.append(("excel", self.t("scope_excel")))
         fill_options(self.scope, choices, "local")
@@ -769,6 +771,9 @@ class RecordDialog(QDialog):
             editor.recolor(palette.text)
 
     def _scope_text(self):
+        if self.database:
+            self.scope_hint.setText(self.t("bank_write_hint"))
+            return
         excel = self.scope.currentData() == "excel"
         if self.operation == "delete":
             key = "scope_delete_excel" if excel else "scope_delete_local" if self.record.source else "scope_delete_addition"

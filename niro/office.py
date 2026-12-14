@@ -83,7 +83,8 @@ def roster(view):
         # Column order changes preserve the reference. Duplicate rows stay distinct from stored dossiers.
         return _digest("row", *sorted((col.key, normalize(value)) for col, value in zip(columns, values) if normalize(value)))
 
-    base = {row.number: fingerprint(row.values) for row in view.snapshot.rows}
+    managed = bool(view.snapshot.bank_scope)
+    base = {} if managed else {row.number: fingerprint(row.values) for row in view.snapshot.rows}
     repeats = Counter(base.values())
     result = []
     for number, row in enumerate(view.records, 1):
@@ -95,10 +96,15 @@ def roster(view):
                 value = normalize(raw)
                 if value and view.identity_counts[column, value] == 1:
                     codes.append(raw)
-                    keys.append(_digest(kind, value))
-            previous = base[row.source.number]
-            if repeats[previous] == 1:
-                keys.append(previous)
+                    if not managed:
+                        keys.append(_digest(kind, value))
+            if managed:
+                keys.extend(row.source.links)
+                keys.append(_digest("bank-person", view.snapshot.bank_scope, row.source.number))
+            else:
+                previous = base[row.source.number]
+                if repeats[previous] == 1:
+                    keys.append(previous)
         elif row.overlay:
             keys.append(_digest("local", row.overlay.uid))
         result.append(Staff(row.token, name, row.source.number if row.source else number,
