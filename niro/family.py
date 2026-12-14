@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 import re
 from uuid import uuid4
@@ -85,7 +86,8 @@ SECTIONS = {
     "requests": (
         DATE,
         Field("request", "درخواست خانواده", "Family request", "notes", required=True),
-        Field("status", "وضعیت پیگیری", "Status"),
+        Field("status", "وضعیت پیگیری", "Status", "status"),
+        Field("due_date", "موعد پیگیری", "Follow-up deadline", "date"),
         ACTIONS,
         NOTES,
     ),
@@ -94,6 +96,8 @@ SECTIONS = {
         Field("visited_person", "نام فرد ملاقات‌شده", "Person visited", required=True),
         Field("national_id", "کد ملی فرد ملاقات‌شده", "National ID of person visited", "national_id"),
         Field("team_members", "اعضای تیم سرکشی", "Visiting team members", "notes"),
+        Field("follow_up_due", "موعد سرکشی بعدی", "Next visit deadline", "date"),
+        Field("status", "وضعیت سرکشی بعدی", "Next visit status", "status"),
         ACTIONS,
         NOTES,
     ),
@@ -191,6 +195,9 @@ class FamilyStore:
     @staticmethod
     def _decode(key, revision, payload):
         data = json.loads(_protect(payload, decrypt=True))
+        for section in ("requests", "visits"):
+            for index, row in enumerate(data["records"].get(section, ())):
+                row.setdefault("_record_key", sha256(f"{key}:{section}:{index}".encode()).hexdigest()[:32])
         return FamilyCase(key, revision, data["fields"], data["records"])
 
     def cases(self, account):
@@ -207,6 +214,14 @@ class FamilyStore:
         incoming = {section: list(records.get(section, ())) for section in SECTIONS}
         records = {section: [_clean(record, schema, section, index) for index, record in enumerate(incoming[section])]
                    for section, schema in SECTIONS.items()}
+        for section in ("requests", "visits"):
+            seen = set()
+            for index, (source, row) in enumerate(zip(incoming[section], records[section])):
+                key = source.get("_record_key") or uuid4().hex
+                if key in seen or not re.fullmatch(r"[a-f0-9]{32}", key):
+                    raise FamilyValidationError("invalid_record", section=section, row=index)
+                seen.add(key)
+                row["_record_key"] = key
         receipt_refs = _receipt_refs(incoming["payments"], records["payments"])
         receipts = receipts or {}
         for key, content in receipts.items():

@@ -24,6 +24,7 @@ from .locale import number, translate
 from .office import EVENT_TYPES, Entry, deadline_column, iso_day, preview_edits, reminders, roster, workbook_issues
 from .pages import _scroll
 from .record_fields import DateField, date_from_text
+from .recovery import can_backup
 from .state import atomic_file, namespace
 from .widgets import ColumnsDialog, ComboBox, button, card, escaped_tooltip, field, fill_options, icon, label, row_layout, section_header
 from .workbook import WorkbookError, update_workbook_cells
@@ -210,9 +211,17 @@ class OfficePage(QWidget):
             ("timekeeping", "attendance", window.open_timekeeping), ("health", "excel", window.open_quality),
             ("query", "search", window.open_phrase),
             ("access", "shield", window.open_access), ("audit", "reports", window.open_audit),
+            ("document_search", "search", window.open_document_search),
+            ("import_batch", "excel", window.open_import_batch),
+            ("profile_recovery", "shield", window.open_profile_recovery),
         ]
         account = window.account
-        visible = ("dossiers", "reminders", "birthdays", "timekeeping", "health", "query") if account.sees_sensitive else ("query",)
+        visible = ("dossiers", "reminders", "birthdays", "timekeeping", "health", "query",
+                   "document_search") if account.sees_sensitive else ("query",)
+        if account.controls_source and account.writes_workbook:
+            visible = (*visible, "import_batch")
+        if can_backup(account):
+            visible = (*visible, "profile_recovery")
         if account.manages_accounts:
             visible = (*visible, "access")
         if account.reviews_history:
@@ -241,7 +250,7 @@ class OfficePage(QWidget):
 
     def set_connected(self, enabled):
         for name, pair in self.actions.items():
-            pair[0].setEnabled(enabled or name in ("access", "audit"))
+            pair[0].setEnabled(enabled or name in ("access", "audit", "document_search", "profile_recovery"))
 
     def set_reminders(self, count):
         self.notice.setText(self.window.t("next_deadlines", number=self.window.n(count)))
@@ -289,6 +298,12 @@ class DossierDialog(OfficeDialog):
             control.setEnabled(self.account.edits)
         actions(controls, self.search, find, batch, individual)
         form_field(controls, self.t("pick_person"), self.person)
+        self.tasks_button = button(self.t("task_followups"))
+        self.forms_button = button(self.t("word_forms"))
+        self.tasks_button.clicked.connect(self.open_tasks)
+        self.forms_button.clicked.connect(self.open_forms)
+        self.forms_button.setVisible(self.account.exports)
+        actions(controls, self.tasks_button, self.forms_button)
         self.history = ()
         self.summary = label("", "chip", True)
         self.content.addWidget(self.summary)
@@ -309,6 +324,10 @@ class DossierDialog(OfficeDialog):
         self.delete_entry = button(self.t("delete"), "danger")
         self.copy_attachment = button(self.t("save_attachment"))
         actions(self.content, self.add_entry, self.edit_entry, self.delete_entry, self.copy_attachment)
+        self.event_task_button = button(self.t("task_from_item"))
+        self.event_task_button.setVisible(self.account.edits)
+        self.event_task_button.clicked.connect(self.open_event_task)
+        actions(self.content, self.event_task_button)
         for control in self.findChildren(type(find)):
             control.setAutoDefault(False)
         self.person.currentIndexChanged.connect(self.refresh)
@@ -344,6 +363,7 @@ class DossierDialog(OfficeDialog):
         timeline = self.tabs.currentWidget() is self.timeline
         for control in (self.category, self.add_entry, self.edit_entry, self.delete_entry, self.copy_attachment):
             control.setVisible(timeline)
+        self.event_task_button.setVisible(timeline and self.account.edits)
 
     def relative_selection(self):
         person = self.selected()
@@ -423,6 +443,38 @@ class DossierDialog(OfficeDialog):
         self.edit_entry.setEnabled(bool(item and self.account.edits))
         self.delete_entry.setEnabled(bool(item and self.account.edits))
         self.copy_attachment.setEnabled(bool(item and item.data.get("file") and self.account.exports))
+        person = self.selected()
+        self.tasks_button.setEnabled(bool(person and self.relative_tokens(person)))
+        self.forms_button.setEnabled(bool(person))
+        self.event_task_button.setEnabled(bool(item and person and self.relative_tokens(person) and self.account.edits))
+
+    def open_tasks(self):
+        from .tasks import TaskSource
+        person = self.selected()
+        tokens = self.relative_tokens(person) if person else ()
+        if tokens and self.current():
+            self.window.open_tasks(TaskSource("employee", self.scope, tokens[0]), parent=self)
+
+    def open_forms(self):
+        from .word_forms_ui import PersonnelFormsDialog
+        person = self.selected()
+        if person and self.account.exports and self.current():
+            PersonnelFormsDialog(self.window, person, parent=self).exec()
+
+    def open_event_task(self):
+        from .task_ui import edit_task
+        from .tasks import TaskSource
+        person = self.selected()
+        entry = self.timeline.chosen(self.entries)
+        tokens = self.relative_tokens(person) if person else ()
+        if not (tokens and entry and self.account.edits and self.current()):
+            return
+        kind = "contract" if entry.data["type"] == "contract" else "reminder"
+        source = TaskSource(kind, self.scope, tokens[0], entry.key)
+        due = date_from_text(entry.data.get("due", ""))
+        if edit_task(self.window, parent=self, source=source, title=entry.data["title"][:200],
+                     due=iso_day(due) if due.isValid() else ""):
+            self.window.refresh_workdesk()
 
     def refresh(self):
         person = self.selected()

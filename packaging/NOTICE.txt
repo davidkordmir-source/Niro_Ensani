@@ -54,3 +54,12 @@ https://github.com/IBM/plex
 
 The installer and launcher are built with NSIS.
 https://nsis.sourceforge.io/License
+
+Offline document search
+Tesserocr (MIT), Tesseract (Apache 2.0) and PDFium (BSD-3-Clause and other
+licenses) are included with upstream wheel notices under app/vendor.
+https://pypi.org/project/tesserocr/2.13.0/
+https://pypi.org/project/pypdfium2/5.15.2/
+The Persian and English models under app/niro/assets/tessdata are distributed
+under Apache 2.0 from tessdata_fast 4.1.0.
+https://github.com/tesseract-ocr/tessdata_fast/tree/65727574dfcd264acbb0c3e07860e4e9e9b22185

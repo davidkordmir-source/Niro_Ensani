@@ -496,6 +496,8 @@ def _self_test(app, system_font, output):
                 assert picker.system() != JALALI
                 assert picker.calendar.selectedDate() == today
                 assert picker.system() == GREGORIAN
+                from .workspace_smoke import smoke_workspace
+                smoke_workspace(app, window, root, today)
             except Exception as error:
                 result.append(error)
             else:
@@ -503,7 +505,7 @@ def _self_test(app, system_font, output):
             app.quit()
         checks.timeout.connect(check)
         checks.start()
-        QTimer.singleShot(10000, app.quit)
+        QTimer.singleShot(60000, app.quit)
         app.exec()
         if not result:
             raise RuntimeError(f"Timed out at {window.page_key}: {window.analytics.status.text()}")
@@ -537,18 +539,35 @@ def main() -> int:
     language = settings.value("language", "fa", str)
     if language not in ("fa", "en"):
         language = "fa"
-    colors = THEMES.get(settings.value("theme", DEFAULT_THEME, str), THEMES[DEFAULT_THEME])
-    app.setStyleSheet(style(colors))
-    font_key = settings.value("font", "vazir", str)
-    app.setFont(interface_font(font_key if font_key in FONT_NAMES else "vazir", system_font))
     root = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation))
+    from .recovery import RecoveryError, apply_pending_restore
+
     try:
-        store = Store(root)
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
         lock = QLockFile(str(root / "running.lock"))
         lock.setStaleLockTime(0)
         if not lock.tryLock(0):
             QMessageBox.information(None, "Niro Desk", translate(language, "already_running"))
             return 0
+    except OSError:
+        QMessageBox.warning(None, "Niro Desk", translate(language, "permission_error"))
+        return 1
+    try:
+        safety = apply_pending_restore(root, settings)
+    except (RecoveryError, OSError, sqlite3.Error) as error:
+        QMessageBox.warning(None, "Niro Desk", translate(language, "profile_restore_failed", reason=str(error)))
+        return 1
+    if safety:
+        language = settings.value("language", language, str)
+        if language not in ("fa", "en"):
+            language = "fa"
+        QMessageBox.information(None, "Niro Desk", translate(language, "profile_restore_done", path=str(safety)))
+    colors = THEMES.get(settings.value("theme", DEFAULT_THEME, str), THEMES[DEFAULT_THEME])
+    app.setStyleSheet(style(colors))
+    font_key = settings.value("font", "vazir", str)
+    app.setFont(interface_font(font_key if font_key in FONT_NAMES else "vazir", system_font))
+    try:
+        store = Store(root)
         access = Access(store)
     except (OSError, sqlite3.Error):
         QMessageBox.warning(None, "Niro Desk", translate(language, "permission_error"))

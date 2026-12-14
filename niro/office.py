@@ -196,7 +196,8 @@ class OfficeStore:
 def deadline_column(column):
     caption = normalize(column.label)
     return (any(word in caption for word in ("پایان قرارداد", "اتمام قرارداد", "انقضا", "سررسید", "معتبر تا",
-                                              "expiry", "expiration", "contract end", "due date", "valid until"))
+                                              "تاریخ ارتقا", "موعد ارتقا", "expiry", "expiration", "contract end",
+                                              "promotion date", "promotion due", "due date", "valid until"))
             or "اعتبار" in caption and is_date_column(caption))
 
 
@@ -205,27 +206,33 @@ class Reminder:
     person: Staff
     title: str
     due: str
+    reference: str
+    kind: str = "reminder"
 
 
 def reminders(view, staff, events, today, lead, date_columns, required):
     limit = today.addDays(lead)
     since = tuple((i, column) for i, column in enumerate(view.snapshot.columns) if column.key in date_columns)
     mandatory = tuple((i, column) for i, column in enumerate(view.snapshot.columns) if column.key in required)
-    people = {key: person for person in staff for key in person.tokens}
+    counts = Counter(key for person in staff for key in person.tokens)
+    people = {key: person for person in staff for key in person.tokens if counts[key] == 1}
     notices = []
     for person in staff:
         for i, column in since:
             day = date_from_text(person.values[i])
             if day.isValid() and day <= limit:
-                notices.append(Reminder(person, column.label, iso_day(day)))
+                title = normalize(column.label)
+                kind = "contract" if "قرارداد" in title or "contract" in title else "reminder"
+                notices.append(Reminder(person, column.label, iso_day(day), _digest("column", column.key), kind))
         for i, column in mandatory:
             if not person.values[i].strip():
-                notices.append(Reminder(person, column.label, ""))
+                notices.append(Reminder(person, column.label, "", _digest("required", column.key)))
     for event in events:
         due = date_from_text(event.data.get("due", ""))
         person = people.get(event.subject)
         if person and due.isValid() and due <= limit:
-            notices.append(Reminder(person, event.data["title"], iso_day(due)))
+            kind = "contract" if event.data.get("type") == "contract" else "reminder"
+            notices.append(Reminder(person, event.data["title"], iso_day(due), event.key, kind))
     return tuple(sorted(notices, key=lambda item: (not item.due, item.due, item.person.name, item.title)))
 
 

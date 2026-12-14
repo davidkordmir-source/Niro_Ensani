@@ -68,9 +68,10 @@ class WorkspaceChrome(QFrame):
             line.addWidget(item, 1)
         stack.addWidget(bar)
 
-    def compact(self, value):
+    def compact(self, width):
         for key, item in self.tabs.items():
-            title = "" if value and key in ("analytics", "attendance", "office") else self.t(key)
+            compact = width < 1260 and key in ("analytics", "attendance", "office", "settings")
+            title = "" if compact or (width < 900 and key == "reports") else self.t(key)
             if title != item.text():
                 item.setText(title)
 
@@ -78,7 +79,7 @@ class WorkspaceChrome(QFrame):
         self.brand_mark.setPixmap(brandmark(palette, 43))
         self.commands.setIcon(icon("search", palette.accent, 17))
         self.source.setIcon(icon("excel", palette.accent, 17))
-        page_icons = {"office": "briefcase", "martyrs": "people"}
+        page_icons = {"office": "briefcase", "martyrs": "people", "workdesk": "attendance"}
         for key, item in self.tabs.items():
             item.setIcon(icon(page_icons.get(key, key),
                               palette.accent if key == selected else palette.muted, 17))

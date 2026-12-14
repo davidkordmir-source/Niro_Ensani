@@ -352,6 +352,8 @@ class _SheetData:
             number = int(row.get("r", str(next_number)))
             self.row_nodes[number] = row
             next_number = number + 1
+        self.last_row_node = max(self.row_nodes, default=0)
+        self.last_appended = None
         self.table_part: str | None = None
         self.table: ET._Element | None = None
         self.table_end = 0
@@ -420,12 +422,14 @@ class _SheetData:
         if existing is not None:
             return existing
         row = ET.Element(_tag("row"), r=str(number))
-        following = next((n for n in sorted(self.row_nodes) if n > number), None)
+        following = (min((n for n in self.row_nodes if n > number), default=None)
+                     if number < self.last_row_node else None)
         if following:
             self.row_nodes[following].addprevious(row)
         else:
             self.data.append(row)
         self.row_nodes[number] = row
+        self.last_row_node = max(self.last_row_node, number)
         return row
 
     def _cell(self, row: ET._Element, number: int, index: int, style: str | None) -> ET._Element:
@@ -481,9 +485,12 @@ class _SheetData:
 
     def _append_row(self) -> tuple[int, bool]:
         if self.table is None:
+            if self.last_appended is not None:
+                return self.last_appended + 1, False
             occupied = [number for number, row in self.row_nodes.items() if any(map(self._has_contents, _row_cells(row).values()))]
             return max([self.header_row, *occupied]) + 1, False
-        for number in range(self.header_row + 1, self.table_end - self.totals + 1):
+        begin = max(self.header_row, self.last_appended or 0) + 1
+        for number in range(begin, self.table_end - self.totals + 1):
             row = self.row_nodes.get(number)
             cells = _row_cells(row) if row is not None else {}
             if not any(self._has_contents(cell) for index, cell in cells.items() if self.table_start_col <= index <= self.table_end_col):
@@ -539,6 +546,7 @@ class _SheetData:
             new_range = f"{_letter(self.table_start_col)}{self.header_row}:{_letter(self.table_end_col)}{number}"
             old_range = self.table.get("ref")
             self.table.set("ref", new_range)
+            self.table_end = number
             for element in self.table.iter():
                 if element is not self.table and element.get("ref") == old_range:
                     element.set("ref", new_range)
@@ -558,6 +566,7 @@ class _SheetData:
                 dimension.set("ref", f"{_letter(min([left, *touched]))}{min(top, number)}:{_letter(max([right, *touched]))}{max(bottom, number)}")
         if serialize:
             parts[self.sheet.part] = _xml_bytes(self.root)
+        self.last_appended = number if operation == "add" and any(values.values()) else None
         return parts
 
 
@@ -672,7 +681,30 @@ def update_workbook_cells(snapshot, edits, backup):
     return _edit_package(snapshot, edit, backup)
 
 
-def _edit_package(snapshot, edit, backup):
+def update_workbook_batch(snapshot, edits, additions, backup, *, stage):
+    """Apply edits and additions in one revision, staging its undo information before replacement."""
+    if not edits and not additions:
+        return snapshot
+
+    def edit(original):
+        reader = _Reader(original)
+        sheet = reader.select((snapshot.sheet.key, snapshot.sheet.label))
+        parts = {}
+        for number, values in edits.items():
+            sheet.change("edit", number, values, serialize=False)
+        for values in additions:
+            parts.update(sheet.change("add", None, values, serialize=False))
+        calc = reader.book.find(_tag("calcPr"))
+        if calc is not None:
+            calc.set("fullCalcOnLoad", "1")
+        parts[sheet.sheet.part] = _xml_bytes(sheet.root)
+        parts[BOOK] = _xml_bytes(reader.book)
+        return parts, set()
+
+    return _edit_package(snapshot, edit, backup, stage=stage)
+
+
+def _edit_package(snapshot, edit, backup, *, stage=None):
     path = snapshot.path
     _check_excel_lock(path)
     raw, signature = _read_bytes(path)
@@ -701,11 +733,41 @@ def _edit_package(snapshot, edit, backup):
         if stamp(path) != signature:
             raise WorkbookError("source_changed")
         backup(raw)
+        if stage is not None:
+            stage(raw, result)
         _check_excel_lock(path)
         if stamp(path) != signature:
             raise WorkbookError("source_changed")
         _replace_source(temp, path)
         return Snapshot(result.path, stamp(path), result.revision, result.sheet, result.sheets, result.columns, result.rows)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def restore_workbook_revision(snapshot, payload, backup):
+    """Restore a reviewed prior revision only while the current revision still matches."""
+    path = snapshot.path
+    _check_excel_lock(path)
+    raw, signature = _read_bytes(path)
+    if sha256(raw).hexdigest() != snapshot.revision:
+        raise WorkbookError("source_changed")
+    descriptor, name = mkstemp(dir=path.parent, prefix=".niro-", suffix=".tmp")
+    temp = Path(name)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.name != "nt":
+            temp.chmod(stat.S_IMODE(path.stat().st_mode))
+        restored = _snapshot(path, payload, stamp(temp), (snapshot.sheet.key, snapshot.sheet.label))
+        backup(raw)
+        _check_excel_lock(path)
+        if stamp(path) != signature:
+            raise WorkbookError("source_changed")
+        _replace_source(temp, path)
+        return Snapshot(restored.path, stamp(path), restored.revision, restored.sheet,
+                        restored.sheets, restored.columns, restored.rows)
     finally:
         temp.unlink(missing_ok=True)
 

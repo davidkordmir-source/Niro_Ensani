@@ -17,7 +17,10 @@ from .office_ui import RowsTable, actions, confirm
 from .pages import _page_layout
 from .record_fields import DateField, date_from_text
 from .state import atomic_file
-from .widgets import button, card, icon, label, section_header
+from .task_ui import edit_task
+from .tasks import STATUSES, TaskSource
+from .locale import translate
+from .widgets import ComboBox, button, card, fill_options, icon, label, section_header
 from .workbook import normalize
 
 
@@ -45,7 +48,10 @@ def show_fields(form, fields, values, language):
     while form.rowCount():
         form.removeRow(0)
     for field in fields:
-        value = label(values.get(field.key) or "—", wrap=True)
+        text = values.get(field.key)
+        if field.kind == "status" and text in STATUSES:
+            text = translate(language, "task_status_" + text)
+        value = label(text or "—", wrap=True)
         value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         form.addRow(label(field.label(language), "smallMuted"), value)
 
@@ -72,6 +78,12 @@ class FamilyForm(QDialog):
             value = values.get(field.key, "")
             if field.kind == "date":
                 control = DateField(value, page.language)
+            elif field.kind == "status":
+                control = ComboBox()
+                choices = [(key, self.t("task_status_" + key)) for key in STATUSES]
+                if value and value not in STATUSES:
+                    choices.insert(0, (value, value))
+                fill_options(control, choices, value or "open")
             elif field.kind == "notes":
                 control = QPlainTextEdit(value)
                 control.setFixedHeight(86)
@@ -146,7 +158,10 @@ class FamilyForm(QDialog):
         values = {}
         for field in self.fields:
             control = self.inputs[field.key]
-            value = (control.toPlainText() if isinstance(control, QPlainTextEdit) else control.text()).strip()
+            if field.kind == "status":
+                value = control.currentData()
+            else:
+                value = (control.toPlainText() if isinstance(control, QPlainTextEdit) else control.text()).strip()
             if value and field.kind == "date" and not date_from_text(value).isValid():
                 self.error(self.t("family_bad_date", field=control.accessibleName()))
                 control.setFocus()
@@ -211,6 +226,11 @@ class FamilySection(QWidget):
         self.edit_button.setVisible(page.account.edits)
         self.delete_button.setVisible(page.account.deletes)
         self.buttons = [self.add_button, self.edit_button, self.delete_button]
+        self.task_button = None
+        if key in ("requests", "visits") and page.account.edits:
+            self.task_button = button(page.t("task_from_item"))
+            self.task_button.clicked.connect(self.follow_up)
+            self.buttons.append(self.task_button)
         if key == "payments":
             self.export_button = button(page.t("family_export_receipt"))
             self.export_button.setVisible(page.account.exports)
@@ -233,6 +253,18 @@ class FamilySection(QWidget):
         if self.page.account.edits and self.selected():
             self.page.edit_row(self.key, self.row())
 
+    def follow_up(self):
+        case, row = self.page.case, self.selected()
+        if not case or not row:
+            return
+        request = self.key == "requests"
+        title = row["request"] if request else row["visited_person"]
+        due = date_from_text(row.get("due_date" if request else "follow_up_due", ""))
+        source = TaskSource("request" if request else "visit", subject=case.key, reference=row["_record_key"])
+        if edit_task(self.page.window, parent=self, source=source, title=" ".join(title.split())[:200],
+                     due=due.toString("yyyy-MM-dd") if due.isValid() else ""):
+            self.page.window.refresh_workdesk()
+
     def present_row(self, *_):
         values = self.selected()
         while self.form.rowCount():
@@ -243,6 +275,8 @@ class FamilySection(QWidget):
                 self.form.addRow(label(self.page.t("family_receipt")), label(values["receipt_name"], wrap=True))
         self.edit_button.setEnabled(bool(values and self.page.account.edits))
         self.delete_button.setEnabled(bool(values and self.page.account.deletes))
+        if self.task_button:
+            self.task_button.setEnabled(bool(values))
         if self.key == "payments":
             self.export_button.setEnabled(bool(values.get("receipt_id") and self.page.account.exports))
 
@@ -260,6 +294,8 @@ class FamilySection(QWidget):
             amounts = [int(record[key]) for key in self.amount_keys if key in record]
             values["total"] = self.page.window.n(sum(amounts)) if amounts else ""
             values["payslip"] = record.get("payslip") or record.get("receipt_name", "")
+        if values.get("status") in STATUSES:
+            values["status"] = self.page.t("task_status_" + values["status"])
         return tuple(values.get(column, "") for column in self.columns)
 
 
@@ -321,8 +357,13 @@ class FamilyPage(QWidget):
         body.addWidget(self.tabs, 1)
         self.edit_button = button(self.t("family_edit_info"))
         self.delete_button = button(self.t("family_delete_case"), "danger")
+        self.tasks_button = button(self.t("task_followups"))
+        self.forms_button = button(self.t("word_forms"))
         self.edit_button.clicked.connect(lambda: self.edit_case(self.case))
         self.delete_button.clicked.connect(self.delete_case)
+        self.tasks_button.clicked.connect(self.open_tasks)
+        self.forms_button.clicked.connect(self.open_forms)
+        actions(body, self.tasks_button, self.forms_button)
         actions(body, self.edit_button, self.delete_button)
         split.addWidget(directory)
         split.addWidget(summary)
@@ -380,6 +421,8 @@ class FamilyPage(QWidget):
         self.open_button.setEnabled(present)
         self.edit_button.setVisible(present and self.account.edits)
         self.delete_button.setVisible(present and self.account.deletes)
+        self.tasks_button.setVisible(present)
+        self.forms_button.setVisible(present and self.account.exports)
         if present:
             self.title.setText(self.case.fields["full_name"])
         show_fields(self.info_form, CASE_FIELDS, self.case.fields if present else {}, self.language)
@@ -391,6 +434,15 @@ class FamilyPage(QWidget):
             self.tabs.setCurrentIndex(0)
             self.tabs.setFocus()
 
+    def open_tasks(self):
+        if self.case:
+            self.window.open_tasks(TaskSource("family", subject=self.case.key), parent=self)
+
+    def open_forms(self):
+        if self.case and self.account.exports:
+            from .word_forms_ui import FamilyFormsDialog
+            FamilyFormsDialog(self.window, self.case, parent=self).exec()
+
     def edit_case(self, case=None):
         if not self.loaded or not self.account.edits:
             return
@@ -399,6 +451,7 @@ class FamilyPage(QWidget):
             saved = self.store.save(self.account, values, case.records if case else {}, previous=case)
             self.reload(saved.key, new_case=True)
             self.tabs.setCurrentIndex(0)
+            self.window.refresh_workdesk()
 
         title = self.t("family_edit_info" if case else "family_new")
         FamilyForm(self, title, CASE_FIELDS, case.fields if case else {}, persist).exec()
@@ -411,11 +464,14 @@ class FamilyPage(QWidget):
 
         def persist(values, receipts):
             index = len(current) if row is None else row
+            if row is not None and "_record_key" in current[row]:
+                values["_record_key"] = current[row]["_record_key"]
             updated = [*current[:index], values, *current[index + 1:]]
             records = {**case.records, key: updated}
             saved = self.store.save(self.account, case.fields, records, previous=case, receipts=receipts)
             self.reload(saved.key)
             self.section_panels[key].show_records(saved.records[key], index)
+            self.window.refresh_workdesk()
 
         title = f"{self.t('family_' + key)} · {case.fields['full_name']}"
         FamilyForm(self, title, SECTIONS[key],
@@ -446,6 +502,7 @@ class FamilyPage(QWidget):
             self.message(self.t("family_save_error"))
         else:
             self.reload()
+            self.window.refresh_workdesk()
 
     def export_receipt(self, payment):
         if self.case is None or not payment.get("receipt_id") or not self.account.exports:

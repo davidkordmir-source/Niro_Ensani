@@ -29,7 +29,7 @@ from .dashboard_tools import LayoutDialog, PhraseDialog, ResultsDialog, export_p
 from .desktop_chrome import CommandDialog, WorkspaceChrome
 from .desktop_tools import DesktopTools
 from .family import FamilyStore
-from .family_ui import FamilyPage
+from .family_ui import FamilyPage, select_row
 from .filters import Rule, filter_records
 from .insights import evaluate, load_dataset, prepare_profile, save_attendance, tr as insight_text
 from .insights_page import AnalyticsPage, SourceDialog
@@ -44,10 +44,13 @@ from .record_fields import DEFAULT_COMBO_COLUMNS
 from .reports import Report, export
 from .schema import PROFILE_SHEET
 from .state import Store, namespace
+from .task_ui import TasksDialog
+from .tasks import TaskStore
 from .theme import ASSETS, DEFAULT_THEME, FONT_NAMES, THEMES, application_palette, interface_font, style
 from .time_ui import TimekeepingDialog
 from .widgets import ColumnsDialog, ElidedLabel, RecordDialog, button, icon, label, row_layout
 from .workbook import WorkbookError, group_key, make_template, normalize, read_workbook, stamp, update_workbook
+from .workdesk import WorkdeskPage, calendar_agenda
 
 
 def _report_rows(view, indexes, rules, any_match):
@@ -104,6 +107,7 @@ class Window(QMainWindow):
         self.account = account if account else Account()
         self.office_store = OfficeStore(store)
         self.family_store = FamilyStore(store)
+        self.task_store = TaskStore(store, self.access)
         self.settings = settings
         self.system_font = system_font
         self.language = settings.value("language", "fa", str)
@@ -121,7 +125,8 @@ class Window(QMainWindow):
         self.last_read = None
         self.problem = ""
         self.status = "disconnected"
-        self.page_key = "dashboard"
+        self.page_key = "workdesk" if self.account.sees_sensitive else "dashboard"
+        self.workdesk_calendar = ()
         self.record_dialog = None
         self.catalog = {}
         self.summary = summarize(None)
@@ -205,15 +210,15 @@ class Window(QMainWindow):
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
         page_keys = (
-            key for key in ("dashboard", "people", "martyrs", "analytics", "office", "attendance", "reports", "settings")
-            if self.account.sees_sensitive or key not in ("martyrs", "analytics", "attendance")
+            key for key in ("workdesk", "dashboard", "people", "martyrs", "analytics", "office", "attendance", "reports", "settings")
+            if self.account.sees_sensitive or key not in ("workdesk", "martyrs", "analytics", "attendance")
         )
         self.chrome = WorkspaceChrome(self.language, page_keys)
         self.chrome.page_requested.connect(self.set_page)
         self.chrome.source_requested.connect(self.choose_file)
         self.chrome.commands_requested.connect(self.open_commands)
         self.chrome.language_requested.connect(lambda: self.set_language("en" if self.language == "fa" else "fa"))
-        self.chrome.compact(self.width() < 1040)
+        self.chrome.compact(self.width())
         self.nav = self.chrome.tabs
         self.link_button = self.chrome.source
         body.addWidget(self.chrome)
@@ -242,6 +247,11 @@ class Window(QMainWindow):
             self.family_page = FamilyPage(self)
             self.pages["martyrs"] = self.family_page
             self.stack.addWidget(self.family_page)
+        self.workdesk = None
+        if "workdesk" in self.nav:
+            self.workdesk = WorkdeskPage(self)
+            self.pages["workdesk"] = self.workdesk
+            self.stack.addWidget(self.workdesk)
         body.addWidget(self.stack, 1)
         status = QFrame()
         status.setObjectName("deskStatus")
@@ -323,11 +333,11 @@ class Window(QMainWindow):
 
     def resizeEvent(self, event):
         if hasattr(self, "chrome"):
-            self.chrome.compact(event.size().width() < 1040)
+            self.chrome.compact(event.size().width())
         super().resizeEvent(event)
 
     def open_commands(self):
-        page_icons = {"office": "briefcase", "martyrs": "people"}
+        page_icons = {"office": "briefcase", "martyrs": "people", "workdesk": "attendance"}
         commands = [(self.t(key), page_icons.get(key, key), lambda page=key: self.set_page(page))
                     for key in self.nav]
         if self.account.controls_source:
@@ -363,6 +373,8 @@ class Window(QMainWindow):
         if key == "analytics":
             self._plan_analysis()
         if key == "martyrs":
+            target.reload()
+        if key == "workdesk":
             target.reload()
         if changed and animate and self.isVisible():
             effect = QGraphicsOpacityEffect(target)
@@ -495,6 +507,8 @@ class Window(QMainWindow):
             self.directory_rules = ()
             self.reminder_count = 0
             self.birthday_count = 0
+            self.workdesk_calendar = ()
+            self.refresh_workdesk()
             if self.birthday_alert:
                 self.birthday_alert.close()
             self._show_metadata()
@@ -794,6 +808,68 @@ class Window(QMainWindow):
         if self.view and self.account.sees_sensitive:
             DossierDialog(self, selected if isinstance(selected, str) else None).exec()
 
+    def refresh_workdesk(self):
+        if self.workdesk is not None and self.page_key == "workdesk":
+            self.workdesk.reload()
+
+    def open_family_case(self, key, *, section=None, reference=""):
+        if self.family_page is None or not self.account.sees_sensitive:
+            return
+        self.set_page("martyrs")
+        page = self.family_page
+        page.reload(key, new_case=True)
+        if page.case is None or page.case.key != key:
+            self.notify(self.t("workdesk_link_unavailable"))
+            return
+        if section:
+            panel = page.section_panels[section]
+            page.tabs.setCurrentWidget(panel)
+            for index, row in enumerate(panel.records):
+                if row.get("_record_key") == reference:
+                    select_row(panel.table, index)
+                    break
+        else:
+            page.open_case()
+
+    def open_task_source(self, source):
+        if not self.account.sees_sensitive:
+            return
+        if source.kind in ("family", "request", "visit"):
+            section = {"request": "requests", "visit": "visits"}.get(source.kind)
+            self.open_family_case(source.subject, section=section, reference=source.reference)
+            return
+        if self.view and source.scope == namespace(self.view.snapshot):
+            matches = [person for person in roster(self.view) if source.subject in person.tokens]
+            if len(matches) == 1:
+                dialog = DossierDialog(self, matches[0].ref)
+                if source.kind == "birthday":
+                    dialog.tabs.setCurrentWidget(dialog.relative_tab)
+                dialog.exec()
+                return
+        self.notify(self.t("workdesk_link_unavailable"))
+
+    def open_tasks(self, source, *, parent=None):
+        if self.account.sees_sensitive:
+            TasksDialog(self, source, parent).exec()
+            self.refresh_workdesk()
+
+    def open_document_search(self):
+        if self.account.sees_sensitive:
+            from .document_search_ui import DocumentSearchDialog
+            DocumentSearchDialog(self).exec()
+
+    def open_import_batch(self):
+        if self.view and self.account.controls_source and self.account.writes_workbook:
+            from .import_batch_ui import ImportBatchDialog
+            ImportBatchDialog(self).exec()
+
+    def open_profile_recovery(self):
+        from .recovery import can_backup
+        if can_backup(self.account):
+            from .recovery_ui import ProfileRecoveryDialog
+            ProfileRecoveryDialog(self).exec()
+            self.refresh_workdesk()
+
     def open_selected_dossier(self):
         selected = self.people.selected()
         if selected:
@@ -832,10 +908,11 @@ class Window(QMainWindow):
         scope, today = namespace(view.snapshot), QDate.currentDate()
 
         def scan():
-            deadlines = reminders(view, roster(view), self.office_store.entries(scope, "profile"),
+            staff = roster(view)
+            deadlines = reminders(view, staff, self.office_store.entries(scope, "profile"),
                                   today, lead, dates, required)
             birthdays = birthday_notices(view, self.office_store.entries(scope, RELATIVE_KIND), today, birthday_lead)
-            return deadlines, birthdays
+            return staff, deadlines, birthdays
 
         def ready(result, error):
             self.reminder_busy = False
@@ -844,7 +921,9 @@ class Window(QMainWindow):
             if self.view is not view or today != QDate.currentDate() or birthday_lead != birthday_settings(self, view)[1]:
                 self.schedule_reminders()
             elif not error:
-                items, birthdays = result
+                staff, items, birthdays = result
+                self.workdesk_calendar = calendar_agenda(self, staff, items, birthdays, scope)
+                self.refresh_workdesk()
                 count = len(items)
                 self.reminder_count = count
                 self.office_page.set_reminders(count)
