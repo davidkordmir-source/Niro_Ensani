@@ -13,10 +13,9 @@ MAX_PHOTO_PIXELS = 65_000_000
 def photo_extensions():
     try:
         from pillow_heif import register_heif_opener
-    except ImportError:
-        pass
-    else:
         register_heif_opener(thumbnails=False)
+    except (ImportError, OSError):
+        pass
     return frozenset(Image.registered_extensions())
 
 

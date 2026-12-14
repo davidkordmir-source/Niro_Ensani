@@ -122,6 +122,23 @@ def included_wheel_member(name: str) -> bool:
     return True
 
 
+def stage_wheel(wheel: Path, vendor: Path):
+    with ZipFile(wheel) as archive:
+        for member in archive.namelist():
+            path = PurePosixPath(member)
+            if member.endswith("/") or not path.parts:
+                continue
+            relative = member
+            if path.parts[0].endswith(".data"):
+                # The wheel format spreads these two trees into site-packages.
+                # In particular, the HEIF decoder locates these DLLs beside its extension.
+                if len(path.parts) < 3 or path.parts[1] not in ("platlib", "purelib"):
+                    continue
+                relative = "/".join(path.parts[2:])
+            if included_wheel_member(relative):
+                copy_member(archive, member, vendor, relative)
+
+
 def stage_project(cache: Path, payload: Path):
     wheels = cache / "wheels"
     wheels.mkdir(exist_ok=True)
@@ -136,10 +153,7 @@ def stage_project(cache: Path, payload: Path):
         raise ValueError("Windows wheels are missing or their package checksums do not match")
     vendor = payload / "vendor"
     for wheel in selected_wheels:
-        with ZipFile(wheel) as archive:
-            for name in archive.namelist():
-                if included_wheel_member(name):
-                    copy_member(archive, name, vendor, name)
+        stage_wheel(wheel, vendor)
     shutil.copytree(ROOT / "niro", payload / "niro", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     shutil.copytree(ROOT / "report_viewer", payload / "report_viewer", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     shutil.copytree(PACKAGING / "licenses", payload / "licenses")
