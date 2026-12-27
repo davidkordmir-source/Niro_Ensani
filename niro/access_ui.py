@@ -1,16 +1,15 @@
 """Offline sign-in, role settings, and activity history."""
 
-from datetime import datetime
 import sqlite3
 
 from PySide6.QtCore import QItemSelectionModel, QTimer, Qt
-from PySide6.QtWidgets import QCheckBox, QDialog, QGridLayout, QLineEdit, QPlainTextEdit, QSplitter, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QDialog, QGridLayout, QLineEdit, QSplitter, QVBoxLayout, QWidget
 
 from .access import Account, SENSITIVE
-from .locale import PERSIAN_DIGITS, STRINGS, translate
-from .office_ui import OfficeDialog, RowsTable, actions, confirm, form_field, popup
+from .locale import STRINGS, translate
+from .office_ui import AuditValues, OfficeDialog, RowsTable, actions, confirm, form_field, popup
 from .widgets import ColumnsDialog, ComboBox, button, card, fill_options, label
-from .workbook import TRANSLATED_LABELS, normalize
+from .workbook import normalize
 
 
 _GRANTS = ("allow_edit", "read_private", "allow_export", "allow_workbook", "allow_deletion")
@@ -42,7 +41,7 @@ def sign_in(access, language):
     def accept():
         nonlocal account
         try:
-            account = access.authenticate(user.text(), password.text())
+            account = access.sign_in(user.text(), password.text())
         except (OSError, sqlite3.Error):
             notice.setText(t("permission_error"))
             return
@@ -234,7 +233,7 @@ class PasswordDialog(OfficeDialog):
         save.clicked.connect(commit)
 
 
-class AuditDialog(OfficeDialog):
+class AuditDialog(OfficeDialog, AuditValues):
     def __init__(self, window):
         super().__init__(window, "audit", (1030, 705))
         self.entries = ()
@@ -284,15 +283,6 @@ class AuditDialog(OfficeDialog):
         else:
             self.select_event()
 
-    def local_time(self, value):
-        when = datetime.fromisoformat(value).astimezone()
-        clock = when.strftime("%H:%M:%S")
-        zone = when.strftime("%z")
-        stamp = f"{clock} {zone[:3]}:{zone[3:]}"
-        if self.language == "fa":
-            stamp = stamp.translate(PERSIAN_DIGITS)
-        return self.day_label(when.date().isoformat()) + "  ·  \u2066" + stamp + "\u2069"
-
     def select_event(self):
         event = self.table.chosen(self.entries)
         self.changes.replace(())
@@ -318,37 +308,3 @@ class AuditDialog(OfficeDialog):
         self.changes.replace((self.display_value(subject) if subject else "—", self.field_name(field),
                               self.display_value(before), self.display_value(after))
                              for subject, field, before, after in changes)
-
-    def field_name(self, value):
-        if value in STRINGS:
-            return self.t(value)
-        if self.language == "en":
-            return TRANSLATED_LABELS.get(normalize(value), value)
-        return value
-
-    def display_value(self, value):
-        if value is None:
-            return "—"
-        if isinstance(value, dict):
-            return self.t(value["key"], **{key: self.display_value(val) for key, val in value.items() if key != "key"})
-        if isinstance(value, bool):
-            return self.t("yes_value" if value else "no_value")
-        if isinstance(value, list):
-            separator = "، " if self.language == "fa" else ", "
-            return separator.join(map(self.display_value, value)) if value else self.t("audit_blank")
-        if isinstance(value, int):
-            return self.num(value)
-        return self.t("audit_blank") if value == "" else str(value)
-
-    def open_full_value(self, index):
-        text = index.data()
-        if not text:
-            return
-        box, layout = popup(self, self.t("audit_changes"), 600, 325)
-        copy = QPlainTextEdit(text)
-        copy.setReadOnly(True)
-        layout.addWidget(copy, 1)
-        close = button(self.t("close"))
-        close.clicked.connect(box.accept)
-        actions(layout, close)
-        box.exec()

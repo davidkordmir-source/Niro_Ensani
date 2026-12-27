@@ -5,7 +5,7 @@ from decimal import Decimal, InvalidOperation
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QInputDialog
 from .personnel import portraits, consolidate, read_tables, workbook_bytes
-from .workbook import normalize, ID_LABELS
+from .workbook import normalize, ID_LABELS, TRANSLATED_LABELS
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -19,9 +19,10 @@ from PySide6.QtWidgets import (
 from .audit import column_names, details, field_changes, message, row_changes
 from .birthdays import RELATIONS, RELATIVE_KIND, birth_date_columns, birthday_notices
 from .insights import date_label
-from .locale import number, translate
-from .office import EVENT_TYPES, Entry, deadline_column, iso_day, preview_edits, reminders, roster, workbook_issues
+from .locale import PERSIAN_DIGITS, STRINGS, number, translate
+from .office import EVENT_TYPES, Entry, deadline_column, has_file, iso_day, preview_edits, reminders, roster, workbook_issues
 from .pages import _scroll
+from .profile_widgets import ProfileHeader, StatusBadge
 from .record_fields import DateField, date_from_text
 from .recovery import can_backup
 from .state import atomic_file, namespace
@@ -267,46 +268,96 @@ class OfficePage(QWidget):
             button_.setIcon(icon(mark, palette.accent, 17))
 
 
-class DossierDialog(OfficeDialog):
+class AuditValues:
+    def local_time(self, value):
+        when = datetime.fromisoformat(value).astimezone()
+        clock = when.strftime("%H:%M:%S")
+        zone = when.strftime("%z")
+        stamp = f"{clock} {zone[:3]}:{zone[3:]}"
+        if self.language == "fa":
+            stamp = stamp.translate(PERSIAN_DIGITS)
+        return self.day_label(when.date().isoformat()) + "  ·  \u2066" + stamp + "\u2069"
+
+    def field_name(self, value):
+        if value in STRINGS:
+            return self.t(value)
+        if self.language == "en":
+            return TRANSLATED_LABELS.get(normalize(value), value)
+        return value
+
+    def display_value(self, value):
+        if value is None:
+            return "—"
+        if isinstance(value, dict):
+            return self.t(value["key"], **{key: self.display_value(val) for key, val in value.items() if key != "key"})
+        if isinstance(value, bool):
+            return self.t("yes_value" if value else "no_value")
+        if isinstance(value, list):
+            separator = "، " if self.language == "fa" else ", "
+            return separator.join(map(self.display_value, value)) if value else self.t("audit_blank")
+        if isinstance(value, int):
+            return self.num(value)
+        return self.t("audit_blank") if value == "" else str(value)
+
+    def open_full_value(self, index):
+        text = index.data()
+        if not text:
+            return
+        box, layout = popup(self, self.t("audit_changes"), 600, 325)
+        copy = QPlainTextEdit(text)
+        copy.setReadOnly(True)
+        layout.addWidget(copy, 1)
+        close = button(self.t("close"))
+        close.clicked.connect(box.accept)
+        actions(layout, close)
+        box.exec()
+
+
+class DossierDialog(OfficeDialog, AuditValues):
     def __init__(self, window, selected=None):
-        super().__init__(window, "dossiers")
-        self.people = roster(self.view)
+        super().__init__(window, "dossiers", (1090, 735))
+        try:
+            self.account = self.office.require_access()
+        except WorkbookError:
+            from dataclasses import replace
+            self.account = replace(window.account, enabled=False)
+            self.problem("access_denied")
+        self.people = roster(self.view) if self.account.sees_sensitive else ()
         self.by_ref = {staff.ref: staff for staff in self.people}
         self.relative_token_counts = Counter(token for person in self.people for token in person.tokens)
-        self.entries = ()
+        self.focus_column = ""
+        self.entries = self.history = ()
         self.person = ComboBox()
+        self.person.setAccessibleName(self.t("pick_person"))
         initial = self.people[:300]
         if selected in self.by_ref and self.by_ref[selected] not in initial:
             initial = (self.by_ref[selected], *initial)
         fill_options(self.person, ((item.ref, self.staff_label(item)) for item in initial), selected)
         self.person.setSizeAdjustPolicy(ComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.resize(1060, 740)
-        header = QHBoxLayout()
-        header.setDirection(QHBoxLayout.Direction.LeftToRight)
-        self.photo = label("عکس", "muted")
-        self.photo.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.photo.setFixedSize(104, 120)
-        header.addWidget(self.photo)
-        controls = QVBoxLayout()
-        header.addLayout(controls, 1)
-        self.content.addLayout(header)
         self.search = QLineEdit()
-        self.search.setPlaceholderText("جست‌وجوی نام یا کد پرسنلی")
+        self.search.setPlaceholderText(self.tr2("جست‌وجوی نام یا کد پرسنلی", "Find a name or personnel ID"))
+        self.search.setAccessibleName(self.search.placeholderText())
         self.search.returnPressed.connect(self.search_people)
         self.search.setClearButtonEnabled(True)
-        find = button("جست‌وجو")
+        find = button(self.tr2("جست‌وجو", "Find"))
         find.clicked.connect(self.search_people)
-        batch = button("پوشه عکس‌ها")
-        batch.clicked.connect(lambda: self.import_photos())
-        individual = button(self.t("photo_individual"))
-        individual.clicked.connect(lambda: self.import_photos(True))
-        for control in (batch, individual):
-            control.setEnabled(self.account.edits)
-        actions(controls, self.search, find, batch, individual)
-        form_field(controls, self.t("pick_person"), self.person)
+        row = row_layout()
+        row.addWidget(self.search, 2)
+        row.addWidget(find)
+        row.addWidget(self.person, 3)
+        self.content.addLayout(row)
         self.person_count = label("", "smallMuted", True)
-        controls.addWidget(self.person_count)
+        self.content.addWidget(self.person_count)
         self.show_person_count(len(self.people))
+        self.header = ProfileHeader(window)
+        self.photo = self.header.photo
+        self.content.addWidget(self.header)
+        self.batch = button(self.tr2("پوشهٔ عکس‌ها", "Photo folder"))
+        self.batch.clicked.connect(lambda: self.import_photos())
+        self.individual = button(self.t("photo_individual"))
+        self.individual.clicked.connect(lambda: self.import_photos(True))
+        for control in (self.batch, self.individual):
+            control.setVisible(self.account.edits)
         self.tasks_button = button(self.t("task_followups"))
         self.forms_button = button(self.t("word_forms"))
         self.tasks_button.setEnabled(False)
@@ -314,42 +365,139 @@ class DossierDialog(OfficeDialog):
         self.tasks_button.clicked.connect(self.open_tasks)
         self.forms_button.clicked.connect(self.open_forms)
         self.forms_button.setVisible(self.account.exports)
-        actions(controls, self.tasks_button, self.forms_button)
-        self.history = ()
-        self.summary = label("", "chip", True)
-        self.content.addWidget(self.summary)
-        self.category = ComboBox()
-        fill_options(self.category, [("", "همه سوابق")] + [(k, self.t("event_" + k)) for k in EVENT_TYPES if k != "family"])
-        self.category.currentIndexChanged.connect(self.filter_entries)
-        actions(self.content, self.category)
+        tools = row_layout()
+        for control, symbol in ((self.tasks_button, "attendance"), (self.forms_button, "reports"),
+                                (self.individual, "people"), (self.batch, "briefcase")):
+            control.setIcon(icon(symbol, window.colors.text, 17))
+            tools.addWidget(control)
+        tools.addStretch(1)
+        self.summary = label("", "smallMuted", True)
+        tools.addWidget(self.summary)
+        self.content.addLayout(tools)
+        self.tabs = QTabWidget()
         self.fields = RowsTable(map(self.t, ("value_name", "data_value")))
         self.timeline = RowsTable([*map(self.t, ("form_date", "field_kind", "field_title", "expiry", "attachment")),
-                                   "مبلغ / مقدار × ضریب", "محل / تماس / وضعیت", self.t("field_note")])
-        self.tabs = QTabWidget()
+                                   self.tr2("مبلغ / مقدار", "Amount / value"),
+                                   self.tr2("محل / وضعیت", "Location / status"), self.t("field_note")])
+        self.documents = RowsTable(map(self.t, ("field_title", "attachment", "form_date", "expiry", "field_kind", "field_note")))
+        self.contracts = RowsTable(map(self.t, ("field_title", "form_date", "expiry", "status", "attachment", "field_note")))
+        self.record_tabs = {self.timeline: "", self.documents: "document", self.contracts: "contract"}
         self.tabs.addTab(self.timeline, self.t("timeline"))
+        self.tabs.addTab(self.documents, self.tr2("مدارک و پیوست‌ها", "Documents and files"))
+        self.tabs.addTab(self.contracts, self.tr2("قراردادها", "Contracts"))
         self.tabs.addTab(self.fields, self.t("contact_sheet"))
         self.build_relative_tab()
+        if self.account.reviews_history:
+            self.build_changes_tab()
+        for table in (*self.record_tabs, self.fields):
+            table.setAccessibleName(self.tabs.tabText(self.tabs.indexOf(table)))
+            table.setShowGrid(False)
+            table.verticalHeader().setDefaultSectionSize(40)
+        self.fields.setColumnWidth(0, 255)
+        self.documents.setColumnWidth(0, 205)
+        self.documents.setColumnWidth(1, 200)
+        self.contracts.setColumnWidth(0, 205)
+        self.kinds = StatusBadge(self.timeline, 1, window)
+        self.contract_status = StatusBadge(self.contracts, 3, window)
+        self.timeline.setColumnWidth(2, 222)
+        self.timeline.setColumnWidth(4, 174)
+        self.timeline.setColumnWidth(6, 152)
+        self.timeline.setColumnWidth(0, 112)
+        self.timeline.setColumnWidth(3, 112)
+        self.timeline.setColumnWidth(1, 112)
+
+        self.category = ComboBox()
+        self.category.setAccessibleName(self.t("field_kind"))
+        fill_options(self.category, [("", self.tr2("همهٔ سوابق", "All records"))]
+                     + [(k, self.t("event_" + k)) for k in EVENT_TYPES if k != "family"])
+        self.category.currentIndexChanged.connect(self.filter_entries)
+        self.record_search = QLineEdit()
+        self.record_search.setClearButtonEnabled(True)
+        self.record_search.setPlaceholderText(self.tr2("جست‌وجو در سوابق و مدارک…", "Search records and files…"))
+        self.record_search.setAccessibleName(self.record_search.placeholderText())
+        self.record_search.textChanged.connect(self.filter_entries)
+        self.record_count = label("", "smallMuted", True)
+        row = row_layout()
+        row.addWidget(self.category)
+        row.addWidget(self.record_search, 1)
+        row.addWidget(self.record_count)
+        self.content.addLayout(row)
         self.content.addWidget(self.tabs, 1)
-        self.add_entry = button(self.t("add"), "primary")
+        self.add_entry = button(self.tr2("افزودن سابقه", "Add record"), "primary")
         self.edit_entry = button(self.t("edit"))
         self.delete_entry = button(self.t("delete"), "danger")
         self.copy_attachment = button(self.t("save_attachment"))
-        actions(self.content, self.add_entry, self.edit_entry, self.delete_entry, self.copy_attachment)
         self.event_task_button = button(self.t("task_from_item"))
-        self.event_task_button.setVisible(self.account.edits)
         self.event_task_button.clicked.connect(self.open_event_task)
-        actions(self.content, self.event_task_button)
+        actions(self.content, self.add_entry, self.edit_entry, self.delete_entry, self.copy_attachment, self.event_task_button)
         for control in self.findChildren(type(find)):
             control.setAutoDefault(False)
         self.person.currentIndexChanged.connect(self.refresh)
-        self.timeline.selectionModel().selectionChanged.connect(self.selection)
+        for table in self.record_tabs:
+            table.selectionModel().selectionChanged.connect(self.selection)
+            table.doubleClicked.connect(lambda: self.edit(self.chosen_entry()))
         self.add_entry.clicked.connect(lambda: self.edit(None))
-        self.edit_entry.clicked.connect(lambda: self.edit(self.timeline.chosen(self.entries)))
-        self.timeline.doubleClicked.connect(lambda: self.edit(self.timeline.chosen(self.entries)))
+        self.edit_entry.clicked.connect(lambda: self.edit(self.chosen_entry()))
         self.delete_entry.clicked.connect(self.remove)
         self.copy_attachment.clicked.connect(self.download)
         self.tabs.currentChanged.connect(self.update_tab_actions)
-        QTimer.singleShot(0, self.refresh)
+        self.update_tab_actions()
+        if self.account.sees_sensitive:
+            QTimer.singleShot(0, self.refresh)
+        else:
+            self.search.setEnabled(False)
+            find.setEnabled(False)
+
+    def tr2(self, fa, en):
+        return fa if self.language == "fa" else en
+
+    def build_changes_tab(self):
+        self.changes_tab = QWidget()
+        body = QVBoxLayout(self.changes_tab)
+        self.changes = RowsTable(map(self.t, ("audit_time", "login_name", "field_kind", "audit_field",
+                                             "audit_before", "audit_after")))
+        self.changes.setAccessibleName(self.t("audit"))
+        self.changes.setColumnWidth(0, 225)
+        self.changes.setColumnWidth(2, 185)
+        self.changes.setShowGrid(False)
+        self.changes.verticalHeader().setDefaultSectionSize(36)
+        self.changes.doubleClicked.connect(self.open_full_value)
+        body.addWidget(label(self.tr2("فقط تغییرات قابل تطبیق در همین بانک نمایش داده می‌شود.",
+                                     "Only changes linked to this person in the current bank are shown."), "smallMuted", True))
+        body.addWidget(self.changes, 1)
+        self.older = button(self.t("audit_older"))
+        self.older.setEnabled(False)
+        self.older.clicked.connect(lambda: self.load_changes(self.before))
+        latest = button(self.t("audit_latest"))
+        latest.clicked.connect(lambda: self.load_changes())
+        self.change_count = label("", "smallMuted")
+        actions(body, latest, self.older, self.change_count)
+        self.tabs.addTab(self.changes_tab, self.t("audit"))
+
+    def load_changes(self, before=None):
+        person = self.selected()
+        if (not self.account.reviews_history or not person or self.busy
+                or self.tabs.currentWidget() is not self.changes_tab or not self.current()):
+            return
+        tokens = frozenset(self.relative_tokens(person))
+        labels = frozenset(" · ".join(filter(None, (person.name, code))) for code in person.codes)
+        self.older.setEnabled(False)
+        self.changes.replace(())
+        self.change_count.setText("")
+
+        def present(result):
+            rows, self.before = result
+            self.changes.replace((self.local_time(when), actor, self.t(operation) if operation in STRINGS else operation,
+                                  self.field_name(field), self.display_value(previous), self.display_value(value))
+                                 for when, actor, operation, field, previous, value in rows)
+            self.older.setEnabled(self.before is not None)
+            self.change_count.setText(self.t("task_count", number=self.num(len(rows))))
+
+        self.run(lambda: self.office.profile_changes(self.scope, tokens, labels, before=before), present)
+
+    def chosen_entry(self):
+        active = self.tabs.currentWidget()
+        return active.chosen(self.entries) if active in self.record_tabs else None
 
     def build_relative_tab(self):
         self.relatives = ()
@@ -357,7 +505,7 @@ class DossierDialog(OfficeDialog):
         body = QVBoxLayout(self.relative_tab)
         self.relative_table = RowsTable(map(self.t, ("birthday_person_name", "birthday_relation", "birthday_birth_date")))
         body.addWidget(self.relative_table, 1)
-        self.relative_add = button(self.t("add"), "primary")
+        self.relative_add = button(self.tr2("افزودن عضو", "Add relative"), "primary")
         self.relative_edit = button(self.t("edit"))
         self.relative_remove = button(self.t("delete"), "danger")
         for control in (self.relative_add, self.relative_edit, self.relative_remove):
@@ -371,10 +519,20 @@ class DossierDialog(OfficeDialog):
         self.tabs.addTab(self.relative_tab, self.t("birthday_relatives"))
 
     def update_tab_actions(self):
-        timeline = self.tabs.currentWidget() is self.timeline
-        for control in (self.category, self.add_entry, self.edit_entry, self.delete_entry, self.copy_attachment):
-            control.setVisible(timeline)
-        self.event_task_button.setVisible(timeline and self.account.edits)
+        active = self.tabs.currentWidget()
+        records = active in self.record_tabs
+        self.add_entry.setText({self.documents: self.tr2("افزودن مدرک", "Add document"),
+                                self.contracts: self.tr2("افزودن قرارداد", "Add contract")}.get(
+                                    active, self.tr2("افزودن سابقه", "Add record")))
+        self.category.setVisible(active is self.timeline)
+        self.record_search.setVisible(records)
+        self.record_count.setVisible(records)
+        for control in (self.add_entry, self.edit_entry, self.event_task_button):
+            control.setVisible(records and self.account.edits)
+        self.copy_attachment.setVisible(records and self.account.exports)
+        self.delete_entry.setVisible(records and self.account.deletes)
+        self.filter_entries()
+        self.load_changes()
 
     def relative_selection(self):
         person = self.selected()
@@ -450,10 +608,10 @@ class DossierDialog(OfficeDialog):
         return self.by_ref.get(self.person.currentData())
 
     def selection(self):
-        item = self.timeline.chosen(self.entries)
+        item = self.chosen_entry()
         self.edit_entry.setEnabled(bool(item and self.account.edits))
-        self.delete_entry.setEnabled(bool(item and self.account.edits))
-        self.copy_attachment.setEnabled(bool(item and item.data.get("file") and self.account.exports))
+        self.delete_entry.setEnabled(bool(item and self.account.deletes))
+        self.copy_attachment.setEnabled(bool(item and has_file(item) and self.account.exports))
         person = self.selected()
         self.tasks_button.setEnabled(bool(person and self.relative_tokens(person)))
         self.forms_button.setEnabled(bool(person))
@@ -476,7 +634,7 @@ class DossierDialog(OfficeDialog):
         from .task_ui import edit_task
         from .tasks import TaskSource
         person = self.selected()
-        entry = self.timeline.chosen(self.entries)
+        entry = self.chosen_entry()
         tokens = self.relative_tokens(person) if person else ()
         if not (tokens and entry and self.account.edits and self.current()):
             return
@@ -488,32 +646,47 @@ class DossierDialog(OfficeDialog):
             self.window.refresh_workdesk()
 
     def refresh(self):
+        if self.busy:
+            return
         person = self.selected()
-        self.entries = ()
-        self.photo.clear()
-        self.history = ()
+        self.entries = self.history = ()
+        self.header.set_person(None, (), "—")
+        self.fields.replace(())
+        if self.account.reviews_history:
+            self.changes.replace(())
+            self.change_count.clear()
+            self.older.setEnabled(False)
         self.message("")
         self.show_relatives(())
         self.filter_entries()
-        values = zip(self.view.snapshot.columns, person.values) if person else ()
-        self.fields.replace((col.title(self.language), value) for col, value in values if value)
-        self.add_entry.setEnabled(bool(person and person.tokens and self.account.edits))
-        self.selection()
-        if person and not person.tokens:
-            self.problem("unmatched_staff")
-        elif person:
-            def load():
-                tokens = set(person.tokens)
-                photos = self.office.entries(self.scope, "photo", tokens)
-                image = self.office.attachment(self.scope, photos[0]) if len(photos) == 1 else None
-                history = self.office.entries(self.scope, "profile", tokens)
-                relatives = self.office.entries(self.scope, RELATIVE_KIND, set(self.relative_tokens(person)))
-                return history, image, relatives
-
-            self.run(load, self.show_entries)
+        self.add_entry.setEnabled(False)
+        self.individual.setEnabled(False)
+        self.tasks_button.setEnabled(False)
+        self.forms_button.setEnabled(False)
+        self.relative_add.setEnabled(False)
+        if not person:
+            self.header.set_person(None, (), self.tr2("نتیجه‌ای یافت نشد", "No matches"))
+            return
+        tokens = self.relative_tokens(person)
+        self.run(lambda: self.office.open_profile(self.scope, tokens, self.actor), self.show_entries)
 
     def show_entries(self, result):
         self.history, image, relatives = result
+        person = self.selected()
+        columns = self.view.snapshot.columns
+        self.header.set_person(person, columns, self.staff_label(person))
+        visible_fields = [(col, value) for col, value in zip(columns, person.values) if value or col.key == self.focus_column]
+        self.fields.replace((col.title(self.language), value or self.t("missing_value")) for col, value in visible_fields)
+        for index, (column, _) in enumerate(visible_fields):
+            if self.focus_column == column.key:
+                self.fields.selectRow(index)
+                self.fields.scrollTo(self.fields.model().index(index, 0))
+                break
+        linked = bool(self.relative_tokens(person))
+        self.add_entry.setEnabled(linked and self.account.edits)
+        self.individual.setEnabled(linked and self.account.edits)
+        if not linked:
+            self.problem("unmatched_staff")
         self.show_relatives(relatives)
         if image:
             pix = QPixmap()
@@ -521,6 +694,8 @@ class DossierDialog(OfficeDialog):
                 self.photo.setPixmap(pix.scaled(self.photo.size(), Qt.AspectRatioMode.KeepAspectRatio,
                                                 Qt.TransformationMode.SmoothTransformation))
         self.filter_entries()
+        self.selection()
+        self.load_changes()
 
     def search_people(self):
         query = normalize(self.search.text())
@@ -546,13 +721,13 @@ class DossierDialog(OfficeDialog):
                 return
             matches, skipped = [(self.selected(), Path(path))], []
         else:
-            folder = QFileDialog.getExistingDirectory(self, "پوشه عکس‌ها")
+            folder = QFileDialog.getExistingDirectory(self, self.batch.text())
             if not folder:
                 return
             matches, skipped = portraits(self.people, folder)
-            if not confirm(self, "تطبیق عکس‌ها",
-                           f"{len(matches)} عکس یکتا ثبت یا جایگزین شود؟\n"
-                           f"بدون تطبیق یا تکراری: {len(skipped)}\n" + "\n".join(skipped[:8])):
+            prompt = self.tr2(f"{len(matches)} عکس یکتا ثبت یا جایگزین شود؟\nبدون تطبیق یا تکراری {len(skipped)}",
+                              f"Save or replace {len(matches)} unique photos?\nUnmatched or duplicate files {len(skipped)}")
+            if not confirm(self, self.tr2("تطبیق عکس‌ها", "Match photos"), prompt + "\n" + "\n".join(skipped[:8])):
                 return
         today = iso_day(QDate.currentDate())
 
@@ -580,51 +755,100 @@ class DossierDialog(OfficeDialog):
         self.run(save, done)
 
     def filter_entries(self):
-        kind = self.category.currentData()
-        self.entries = tuple(e for e in self.history if not kind or e.data["type"] == kind)
+        active = self.tabs.currentWidget()
+        query = normalize(self.record_search.text())
+        today = QDate.currentDate()
+        documents = [e for e in self.history if e.data["type"] == "document" or has_file(e)]
+        contracts = [e for e in self.history if e.data["type"] == "contract"]
         visits = Counter(self.day_label(e.day)[:4] for e in self.history if e.data["type"] == "stay")
         loans = sum(int(e.data["amount"]) for e in self.history if e.data["type"] == "loan")
-        score = sum(Decimal(e.data["amount"]) * Decimal(e.data["factor"])
-                    for e in self.history if e.data["type"] == "score")
-        years = "، ".join(f"{year} ({count})" for year, count in visits.items())
-        self.summary.setText(f"وام دریافتی (ریال): {loans:,}   •   امتیاز: {score:f}   •   دفعات رفاهی به تفکیک سال: {years or '۰'}")
-        self.timeline.replace((self.day_label(e.day), self.t("event_" + e.data["type"]), e.data["title"],
-                               self.day_label(e.data.get("due", "")), e.data.get("file", ""),
-                               " × ".join(filter(None, (e.data.get("amount"), e.data.get("factor")))),
-                               e.data.get("place", ""), e.data.get("notes", "")) for e in self.entries)
+        years = ", ".join(f"{year} ({self.num(count)})" for year, count in visits.items())
+        self.summary.setText("   ·   ".join(filter(None, (
+            self.tr2("وام (ریال) ", "Loans (IRR) ") + self.num(loans) if loans else "",
+            self.tr2("اقامت ", "Stays ") + years if years else "",
+        ))))
+        self.summary.setVisible(bool(self.summary.text()))
+        for table, count in ((self.timeline, len(self.history)), (self.documents, len(documents)),
+                             (self.contracts, len(contracts))):
+            self.tabs.setTabText(self.tabs.indexOf(table), table.accessibleName() + "  " + self.num(count))
+        if active not in self.record_tabs:
+            return
+        if active is self.timeline:
+            kind = self.category.currentData()
+            records = [e for e in self.history if not kind or e.data["type"] == kind]
+        else:
+            records = documents if active is self.documents else contracts
+        self.entries = tuple(e for e in records if not query or query in normalize(" ".join(
+            [self.t("event_" + e.data["type"]), e.day, *map(str, e.data.values())])))
+        self.record_count.setText(self.t("task_count", number=self.num(len(self.entries))) if self.entries else
+                                  self.tr2("موردی برای نمایش نیست", "No matching records"))
+
+        def cells(entry):
+            data = entry.data
+            title, day, kind = data["title"], self.day_label(entry.day), self.t("event_" + data["type"])
+            due, notes = self.day_label(data.get("due", "")), data.get("notes", "")
+            filename = (data.get("file") or self.t("attachment")) if has_file(entry) else "—"
+            if active is self.documents:
+                return title, filename, day, due, kind, notes
+            if active is self.contracts:
+                deadline = date_from_text(data.get("due", ""))
+                status = "—"
+                if deadline.isValid():
+                    delta = today.daysTo(deadline)
+                    if delta < 0:
+                        status = self.t("overdue")
+                    elif delta == 0:
+                        status = self.tr2("امروز", "Today")
+                    else:
+                        status = self.num(delta) + self.tr2(" روز مانده", " days left")
+                return title, day, due, status, filename, notes
+            return (day, kind, title, due, filename, " × ".join(filter(None, (data.get("amount"),
+                    data.get("factor")))), data.get("place", ""), notes)
+
+        if active is self.timeline:
+            self.timeline.setColumnHidden(5, not any(e.data.get("amount") for e in self.entries))
+            self.timeline.setColumnHidden(6, not any(e.data.get("place") for e in self.entries))
+            self.kinds.tones = tuple({"contract": "info", "document": "ok"}.get(e.data["type"], "") for e in self.entries)
+        elif active is self.contracts:
+            self.contract_status.tones = tuple(("warning" if e.data["due"] <= iso_day(today) else "ok")
+                                               if e.data.get("due") else "" for e in self.entries)
+        active.replace(cells(entry) for entry in self.entries)
         self.selection()
 
     def edit(self, old):
         person = self.selected()
-        if not self.account.edits or not person or not person.tokens or not self.current():
+        tokens = self.relative_tokens(person) if person else ()
+        if not self.account.edits or not tokens or not self.current():
             return
         old_values = old.data if old else {}
         box, layout = popup(self, self.t("dossiers"), 530, 550)
         title = form_field(layout, self.t("field_title"), QLineEdit(old_values.get("title", "")))
         kind = ComboBox()
+        preferred = self.record_tabs.get(self.tabs.currentWidget()) or self.category.currentData()
         fill_options(kind, ((key, self.t("event_" + key)) for key in EVENT_TYPES
-                            if key != "family" or old_values.get("type") == "family"),
-                     old_values.get("type", self.category.currentData()))
+                            if key not in ("family", "score") or old_values.get("type") == key),
+                     old_values.get("type", preferred))
         form_field(layout, self.t("field_kind"), kind)
         day = form_field(layout, self.t("form_date"), DateField(old.day if old else iso_day(QDate.currentDate()), self.language))
         due = form_field(layout, self.t("expiry"), DateField(old_values.get("due", ""), self.language))
         place = QLineEdit(old_values.get("place", ""))
         amount = QLineEdit(old_values.get("amount", ""))
         factor = QLineEdit(old_values.get("factor", "1") or "1")
-        amount.setPlaceholderText("مبلغ وام به ریال / مقدار شاخص")
-        factor.setPlaceholderText("ضریب مثبت یا منفی")
+        amount.setPlaceholderText(self.tr2("مبلغ وام به ریال / مقدار شاخص", "Loan in rials / recorded value"))
+        factor.setPlaceholderText(self.tr2("ضریب مثبت یا منفی", "Positive or negative factor"))
         actions(layout, place, amount, factor)
 
         def adapt():
             key = kind.currentData()
-            hint = {"stay": "شهر و هتل", "family": "نسبت و تماس", "housing": "شخصی / سازمانی / ندارد",
-                    "project": "نام پروژه و وضعیت"}.get(key)
+            hint = {"stay": self.tr2("شهر و هتل", "City and hotel"),
+                    "family": self.tr2("نسبت و تماس", "Relationship and contact"),
+                    "housing": self.tr2("شخصی / سازمانی / ندارد", "Owned / organizational / none"),
+                    "project": self.tr2("نام پروژه و وضعیت", "Project name and status")}.get(key)
             place.setPlaceholderText(hint or "")
             place.setVisible(bool(hint))
             amount.setVisible(key in ("score", "loan"))
             factor.setVisible(key == "score")
-            title.setPlaceholderText({"score": "شاخص مانند ساعت اضافه‌کار یا مأموریت",
-                                      "family": "نام عضو خانواده"}.get(key, ""))
+            title.setPlaceholderText({"family": self.tr2("نام عضو خانواده", "Family member name")}.get(key, ""))
 
         kind.currentIndexChanged.connect(adapt)
         adapt()
@@ -673,12 +897,13 @@ class DossierDialog(OfficeDialog):
                             raise ValueError
                         data[key] = str(int(num)) if data["type"] == "loan" else str(num)
                 except (ValueError, InvalidOperation):
-                    notice.setText("مبلغ صحیح و غیرمنفی یا مقدار و ضریب عددی وارد کنید")
+                    notice.setText(self.tr2("مبلغ صحیح و غیرمنفی یا مقدار و ضریب عددی وارد کنید",
+                                            "Enter a nonnegative whole amount or a numeric value and factor."))
                     return
             if data["type"] in ("family", "stay", "housing", "project"):
                 data["place"] = place.text().strip()
             request = Entry("profile", old.subject, iso_day(start), data, old.key) if old else Entry(
-                "profile", person.tokens[0], iso_day(start), data)
+                "profile", tokens[0], iso_day(start), data)
             box.accept()
 
         save.clicked.connect(check)
@@ -692,22 +917,23 @@ class DossierDialog(OfficeDialog):
             self.run(persist, self.changed)
 
     def remove(self):
-        entry = self.timeline.chosen(self.entries)
+        entry = self.chosen_entry()
         person = self.selected()
-        if entry and person and self.account.edits and self.current() and confirm(self, self.t("delete"), self.t("confirm_remove")):
+        if entry and person and self.account.deletes and self.current() and confirm(self, self.t("delete"), self.t("confirm_remove")):
             subject = self.staff_label(person)
             self.run(lambda: self.office.remove(self.scope, entry, self.actor, "dossier_removed", subject=subject), self.changed)
 
     def download(self):
-        entry = self.timeline.chosen(self.entries)
-        if not entry or not self.account.exports or not entry.data.get("file"):
+        entry = self.chosen_entry()
+        if not entry or not self.account.exports or not has_file(entry) or not self.current():
             return
-        path, _ = QFileDialog.getSaveFileName(self, self.t("save_attachment"), entry.data["file"])
+        name = Path(entry.data.get("file") or "attachment").name
+        path, _ = QFileDialog.getSaveFileName(self, self.t("save_attachment"), name)
         if path and self.window._destination_allowed(Path(path)):
             def export():
                 atomic_file(Path(path), self.office.attachment(self.scope, entry))
 
-            log = details(field_changes(entry.data["file"], {}, {"save_copy": Path(path).name}), location="dossiers")
+            log = details(field_changes(name, {}, {"save_copy": Path(path).name}), location="dossiers")
             self.run(self.window.with_audit(export, "attachment_saved", self.view, log),
                      lambda _: self.window.notify(self.t("exported")))
 
@@ -724,15 +950,23 @@ def reminder_settings(window, view):
         lead = min(3660, max(0, int(values.get("lead", 60))))
         dates = set(values.get("dates", [col.key for col in columns if deadline_column(col)]))
         fields = set(values.get("required", [col.key for col in columns if col.identity and "ملی" not in col.label and "national" not in col.key]))
+        required_files = {"document", "contract"}.intersection(values.get("required_files", ()))
     except (ValueError, AttributeError, TypeError):
-        lead, dates, fields = 30, {col.key for col in columns if deadline_column(col)}, set()
-    return name, lead, dates, fields
+        lead, dates, fields, required_files = 60, {col.key for col in columns if deadline_column(col)}, set(), set()
+    return name, lead, dates, fields, required_files
+
+
+def reminder_title(window, item):
+    if not item.missing_file:
+        return item.title
+    kind = window.t("event_" + item.missing_file)
+    return f"فایل {kind} ثبت نشده" if window.language == "fa" else f"{kind} file missing"
 
 
 class ReminderDialog(OfficeDialog):
     def __init__(self, window):
         super().__init__(window, "reminders")
-        self.setting, lead, self.dates, self.required = reminder_settings(window, self.view)
+        self.setting, lead, self.dates, self.required, files = reminder_settings(window, self.view)
         self.lead = QSpinBox()
         self.lead.setRange(0, 3660)
         self.lead.setValue(lead)
@@ -741,6 +975,13 @@ class ReminderDialog(OfficeDialog):
         required = button(self.t("required_fields"))
         refresh = button(self.t("refresh"), "primary")
         actions(self.content, dates, required, refresh)
+        self.files = {key: QCheckBox(self.t("event_" + key)) for key in ("document", "contract")}
+        for key, check in self.files.items():
+            check.setChecked(key in files)
+            check.clicked.connect(self.refresh)
+        prompt = ("هشدار برای نبود دست‌کم یک فایل از هر نوع انتخابی در پرونده" if self.language == "fa" else
+                  "Flag profiles without at least one file of each selected type")
+        actions(self.content, label(prompt, "muted", True), *self.files.values())
         self.table = RowsTable(map(self.t, ("pick_person", "field_title", "expiry", "status")))
         self.content.addWidget(self.table, 1)
         dates.clicked.connect(lambda: self.choose("deadline_fields"))
@@ -767,14 +1008,18 @@ class ReminderDialog(OfficeDialog):
         if self.busy or not self.current():
             return
         lead, dates, required = self.lead.value(), frozenset(self.dates), frozenset(self.required)
-        self.window.settings.setValue(self.setting, json.dumps({"lead": lead, "dates": sorted(dates), "required": sorted(required)}))
+        files = frozenset(kind for kind, check in self.files.items() if check.isChecked())
+        if (lead, dates, required, files) != reminder_settings(self.window, self.view)[1:]:
+            self.window.settings.setValue(self.setting, json.dumps({"lead": lead, "dates": sorted(dates),
+                                                                    "required": sorted(required), "required_files": sorted(files)}))
+            self.window.schedule_reminders()
         today = QDate.currentDate()
         self.run(lambda: reminders(self.view, roster(self.view), self.office.entries(self.scope, "profile"),
-                                   today, lead, dates, required), lambda values: self.present(values, today))
+                                   today, lead, dates, required, files), lambda values: self.present(values, today))
 
     def present(self, values, today):
         self.items = values
-        self.table.replace((self.staff_label(item.person), item.title, self.day_label(item.due),
+        self.table.replace((self.staff_label(item.person), reminder_title(self.window, item), self.day_label(item.due),
                             self.t("missing_value" if not item.due else "overdue" if item.due < iso_day(today) else "upcoming"))
                            for item in values)
         self.window.reminder_count = len(values)
@@ -783,7 +1028,14 @@ class ReminderDialog(OfficeDialog):
     def dossier(self):
         selected = self.table.chosen(self.items)
         if selected and self.current():
-            DossierDialog(self.window, selected.person.ref).exec()
+            dialog = DossierDialog(self.window, selected.person.ref)
+            if selected.column:
+                dialog.focus_column = selected.column
+                dialog.tabs.setCurrentWidget(dialog.fields)
+            elif selected.missing_file:
+                dialog.tabs.setCurrentWidget(dialog.contracts if selected.missing_file == "contract" else dialog.documents)
+            dialog.exec()
+            self.refresh()
 
 
 def birthday_settings(window, view):

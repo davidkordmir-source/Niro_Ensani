@@ -2,10 +2,11 @@
 
 from PySide6.QtCore import QEvent, QSize, Qt, Signal
 from PySide6.QtWidgets import (
-    QButtonGroup, QDialog, QFrame, QLineEdit, QListWidget, QListWidgetItem, QVBoxLayout,
+    QButtonGroup, QDialog, QFrame, QLineEdit, QListWidget, QListWidgetItem, QSizePolicy, QVBoxLayout,
 )
 
 from .locale import translate
+from .theme import DEFAULT_THEME, THEMES
 from .visuals import brandmark
 from .widgets import ElidedLabel, button, icon, label, row_layout
 from .workbook import normalize
@@ -25,14 +26,18 @@ class WorkspaceChrome(QFrame):
         stack.setContentsMargins(0, 0, 0, 0)
         stack.setSpacing(0)
         main = row_layout(9)
-        main.setContentsMargins(25, 10, 25, 9)
+        main.setContentsMargins(25, 8, 25, 8)
         self.brand_mark = label()
         self.brand_mark.setFixedSize(44, 44)
         main.addWidget(self.brand_mark)
         self.name = ElidedLabel("deskBrand")
-        self.name.setMinimumWidth(62)
+        self.name.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        self.name.setMinimumWidth(52)
         self.name.setMaximumWidth(190)
         main.addWidget(self.name)
+        self.edition = label("U L T R A", "ultraEdition")
+        self.edition.setLayoutDirection(Qt.LayoutDirection.LeftToRight)
+        main.addWidget(self.edition)
         main.addStretch(1)
         self.commands = button(self.t("desk_commands"), "deskSearch")
         self.commands.setToolTip(self.t("desk_commands") + " · Ctrl+K")
@@ -42,7 +47,7 @@ class WorkspaceChrome(QFrame):
         self.source = button(self.t("open_source"), "deskSource")
         self.source.clicked.connect(self.source_requested)
         main.addWidget(self.source)
-        self.language = button("EN" if language == "fa" else "فارسی")
+        self.language = button("EN" if language == "fa" else "فارسی", "deskLanguage")
         self.language.setAccessibleName(self.t("language"))
         self.language.setToolTip(self.t("language"))
         self.language.clicked.connect(self.language_requested)
@@ -52,7 +57,7 @@ class WorkspaceChrome(QFrame):
         bar = QFrame()
         bar.setObjectName("deskTabBar")
         line = row_layout(5)
-        line.setContentsMargins(23, 3, 23, 6)
+        line.setContentsMargins(23, 5, 23, 5)
         bar.setLayout(line)
         self.navigation = QButtonGroup(self)
         self.tabs = {}
@@ -77,8 +82,10 @@ class WorkspaceChrome(QFrame):
 
     def recolor(self, palette, selected):
         self.brand_mark.setPixmap(brandmark(palette, 43))
-        self.commands.setIcon(icon("search", palette.accent, 17))
-        self.source.setIcon(icon("excel", palette.accent, 17))
+        ultra = palette == THEMES[DEFAULT_THEME]
+        self.edition.setVisible(ultra)
+        self.commands.setIcon(icon("search", palette.sidebar_text if ultra else palette.accent, 17))
+        self.source.setIcon(icon("excel", palette.good if ultra else palette.accent, 17))
         page_icons = {"office": "briefcase", "martyrs": "people", "workdesk": "attendance"}
         for key, item in self.tabs.items():
             item.setIcon(icon(page_icons.get(key, key),

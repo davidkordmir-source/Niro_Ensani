@@ -9,3 +9,10 @@ dist/
 *.docx
 *.pptx
 *.csv
+
+# Keep local profile databases, recovery archives and diagnostic output private.
+*.sqlite
+*.sqlite-*
+*.nirobackup
+*.log
+.pending-recovery/

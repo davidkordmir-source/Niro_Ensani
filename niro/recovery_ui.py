@@ -35,7 +35,7 @@ _TEXT = {
         "در این سیستم نسخهٔ پشتیبان رمزگذاری نمی‌شود. آن را در محل خصوصی نگه دارید.",
         "On this system, the archive is unencrypted. Store it in a private location.",
     ),
-    "create_done": ("نسخه پشتیبان ذخیره شد.", "Backup saved."),
+    "create_done": ("نسخهٔ پشتیبان بررسی و ذخیره شد.", "Backup verified and saved."),
     "loaded": ("نسخه پشتیبان {date}", "Backup from {date}"),
     "copy_book": ("ذخیرهٔ کپی اکسل", "Save Excel copy"),
     "restore_employee": ("بازیابی پروندهٔ پرسنلی", "Restore personnel dossier"),
@@ -161,7 +161,7 @@ class ProfileRecoveryDialog(OfficeDialog):
             self.archive_status.setText(self.text("loaded", date=date))
             self.update_actions()
 
-        self.perform(lambda: BackupArchive(path), selected)
+        self.perform(lambda: BackupArchive.open_for(self.window.store, self.account, path), selected)
 
     def create_backup(self):
         if not can_backup(self.account) or not self.current():
@@ -189,7 +189,9 @@ class ProfileRecoveryDialog(OfficeDialog):
             destination = self.window._extension(Path(path), ".xlsx")
             if self.window._destination_allowed(destination):
                 archive = self.archive
-                self.perform(lambda: archive.copy_workbook(destination), lambda _: self.problem("recovery_saved"))
+                snapshot = self.view.snapshot if self.view else None
+                self.perform(lambda: archive.export_workbook(self.window.store, self.account, destination, snapshot),
+                             lambda _: self.problem("recovery_saved"))
 
     def restore_employee(self):
         if not self.archive or not self.current() or not can_restore_records(self.account):

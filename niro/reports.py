@@ -49,10 +49,11 @@ class Colors:
 
 
 PALETTES = {
+    "aurora": Colors("10364C", "133452", "0A7474", "E4F4F1", "C0E5E1", "FAFEFF"),
     "formal": Colors("192F49", "1E3552", "266673", "F1F5F8", "D8E2EA", "FFFFFF"),
     "modern": Colors("332147", "462568", "6E3BBA", "F2EAFB", "DED0F1", "FAF6FE"),
 }
-DOC_TYPES = (".xlsx", ".docx", ".pptx", ".csv")
+DOC_TYPES = (".xlsx", ".docx", ".pptx", ".csv", ".pdf")
 P = "http://schemas.openxmlformats.org/presentationml/2006/main"
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -76,7 +77,10 @@ def export(report: Report, destination: Path, *, data_only=False) -> None:
     temporary = Path(filename)
     try:
         writers = {".xlsx": _xlsx, ".docx": _docx, ".pptx": _pptx, ".csv": _csv}
-        if data_only and suffix == ".xlsx":
+        if suffix == ".pdf":
+            from .report_pdf import write_pdf
+            write_pdf(report, temporary)
+        elif data_only and suffix == ".xlsx":
             _xlsx(report, temporary, cover=False)
         else:
             writers[suffix](report, temporary)

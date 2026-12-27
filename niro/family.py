@@ -8,6 +8,7 @@ import json
 import re
 from uuid import uuid4
 
+from .access import Access
 from .audit import details, field_changes
 from .state import _protect
 from .workbook import DIGITS, normalize
@@ -204,6 +205,8 @@ class FamilyStore:
         if not account.sees_sensitive:
             raise PermissionError
         with self.store._connection() as db:
+            db.execute("BEGIN")
+            Access.require_session(db, account)
             cases = [self._decode(*row) for row in db.execute("SELECT case_key, revision, payload FROM family_cases")]
         return tuple(sorted(cases, key=lambda case: (normalize(case.fields["full_name"]), case.key)))
 
@@ -231,6 +234,7 @@ class FamilyStore:
         key = previous.key if previous else uuid4().hex
         with self.store._connection() as db:
             db.execute("BEGIN IMMEDIATE")
+            Access.require_session(db, account)
             before = self._current(db, previous) if previous else None
             if before and not account.deletes:
                 if any(len(records[section]) < len(before.records.get(section, ())) for section in SECTIONS):
@@ -261,6 +265,7 @@ class FamilyStore:
             raise PermissionError
         with self.store._connection() as db:
             db.execute("BEGIN")
+            Access.require_session(db, account)
             self._current(db, case)
             row = db.execute("SELECT payload FROM family_receipts WHERE case_key=? AND receipt_key=?",
                              (case.key, receipt_id)).fetchone()
@@ -289,6 +294,7 @@ class FamilyStore:
             raise PermissionError
         with self.store._connection() as db:
             db.execute("BEGIN IMMEDIATE")
+            Access.require_session(db, account)
             before = self._current(db, previous)
             db.execute("DELETE FROM family_receipts WHERE case_key=?", (before.key,))
             db.execute("DELETE FROM family_cases WHERE case_key=?", (before.key,))

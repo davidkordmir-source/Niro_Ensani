@@ -3,6 +3,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from PySide6.QtCore import QSettings
 
@@ -28,7 +29,7 @@ class RecoveryTests(unittest.TestCase):
         self.account = Account()
 
     def test_full_archive_restores_accounts_and_preferences_after_restart(self):
-        Access(self.source).save(Account(), "Admin", "password123", "admin", True, True)
+        admin = Access(self.source).save(Account(), "Admin", "password123", "admin", True, True)
         self.source.audit("Admin", "", "older")
         self.target.audit("Guest", "", "newer")
         settings = QSettings(str(self.root / "settings.ini"), QSettings.Format.IniFormat)
@@ -36,7 +37,9 @@ class RecoveryTests(unittest.TestCase):
         settings.setValue("dashboard/compact", True)
         settings.setValue("workbook", "active.xlsx")
         destination = self.root / "archive.nirobackup"
-        make_backup(self.source, self.account, destination, settings=capture_settings(settings))
+        with self.assertRaises(PermissionError):
+            make_backup(self.source, self.account, destination, settings=capture_settings(settings))
+        make_backup(self.source, admin, destination, settings=capture_settings(settings))
         settings.setValue("language", "en")
         settings.setValue("dashboard/replaced", 42)
         settings.setValue("workbook", "new-active.xlsx")
@@ -103,6 +106,22 @@ class RecoveryTests(unittest.TestCase):
             self.assertCountEqual(target_tasks.list(self.account), (employee_task, family_task, saved))
             with self.assertRaises(RecoveryError):
                 restore_family(self.target, self.account, backup, case.key)
+
+    def test_archive_roundtrip_failure_keeps_previous_copy(self):
+        path = self.root / "archive.nirobackup"
+        make_backup(self.source, self.account, path)
+        previous = path.read_bytes()
+        with patch("niro.recovery._unpack_file", side_effect=RecoveryError("invalid_backup")):
+            with self.assertRaises(RecoveryError):
+                make_backup(self.source, self.account, path)
+        self.assertEqual(path.read_bytes(), previous)
+        with BackupArchive.open_for(self.source, self.account, path) as verified:
+            self.assertTrue(verified.database.exists())
+        self.assertEqual(self.source.audit_entries("")[0][2], "profile_backup_opened")
+        path.write_bytes(previous[:len(previous) // 2])
+        with self.assertRaises(RecoveryError):
+            BackupArchive.open_for(self.source, self.account, path)
+        self.assertFalse(pending_restore(self.source.directory))
 
     def test_rejects_bad_archive_and_reserved_destination(self):
         broken = self.root / "bad.nirobackup"

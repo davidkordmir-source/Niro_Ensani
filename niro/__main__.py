@@ -25,37 +25,66 @@ from .window import Window
 
 class Splash(QWidget):
     def __init__(self, language, colors, display_name):
+        from PySide6.QtCore import QRectF
+        from PySide6.QtGui import QPainter
+        from PySide6.QtWidgets import QStyle
+
+        from .visuals import brandmark, draw_banner
+        from .widgets import ElidedLabel, row_layout
+
         super().__init__(None, Qt.WindowType.SplashScreen | Qt.WindowType.FramelessWindowHint)
-        self.setFixedSize(440, 285)
+        rtl = language == "fa"
+        self.setLayoutDirection(Qt.LayoutDirection.RightToLeft if rtl else Qt.LayoutDirection.LeftToRight)
+        self.setFixedSize(530, 274)
         self.setObjectName("splash")
         self.setStyleSheet(f"""
             QWidget#splash {{ background:{colors.sidebar}; border:1px solid {colors.sidebar_hover}; }}
             QLabel {{ color:{colors.sidebar_text}; }}
-            QLabel#pageTitle {{ color:{colors.sidebar_text}; }}
-            QProgressBar {{ background:{colors.sidebar_hover}; border:none; border-radius:3px; }}
-            QProgressBar::chunk {{ background:{colors.mint}; border-radius:3px; }}
+            QLabel#pageTitle {{ color:{colors.sidebar_text}; font-size:26px; font-weight:700; }}
+            QLabel#splashEdition {{ color:{colors.sidebar_muted}; font-weight:700; font-size:12px; }}
+            QProgressBar {{ background:{colors.sidebar_hover}; border:none; border-radius:2px; }}
+            QProgressBar::chunk {{ background:{colors.mint}; border-radius:2px; }}
         """)
         body = QVBoxLayout(self)
-        body.setContentsMargins(52, 26, 52, 27)
-        body.setSpacing(6)
-        mark = label()
-        mark.setPixmap(QPixmap(str(ASSETS / "niro.png")).scaled(82, 82, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
-        mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        name = label(display_name or translate(language, "default_name"), "pageTitle")
-        name.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        status = label(translate(language, "startup"))
-        status.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        bar = QProgressBar()
-        bar.setRange(0, 0)
-        bar.setTextVisible(False)
-        bar.setFixedHeight(6)
-        body.addStretch()
-        body.addWidget(mark)
-        body.addWidget(name)
-        body.addWidget(status)
-        body.addSpacing(14)
-        body.addWidget(bar)
-        body.addStretch()
+        body.setContentsMargins(15, 15, 15, 15)
+        body.setSpacing(10)
+        illustration = QPixmap(1000, 272)
+        illustration.fill(Qt.GlobalColor.transparent)
+        illustration.setDevicePixelRatio(2)
+        painter = QPainter(illustration)
+        draw_banner(painter, QRectF(0, 0, 500, 136), colors, rtl)
+        if not colors.graphic:
+            painter.drawPixmap(205, 23, brandmark(colors, 90))
+        painter.end()
+        panorama = label()
+        panorama.setPixmap(illustration)
+        body.addWidget(panorama)
+        row = row_layout(12)
+        row.setContentsMargins(8, 0, 8, 0)
+        if colors.graphic:
+            mark = label()
+            mark.setPixmap(brandmark(colors, 48))
+            row.addWidget(mark)
+        heading = QVBoxLayout()
+        heading.setSpacing(0)
+        name = ElidedLabel("pageTitle")
+        name.setText(display_name or translate(language, "default_name"))
+        name.setAccessibleName(name.full_text)
+        heading.addWidget(name)
+        heading.addWidget(label(translate(language, "startup")))
+        row.addLayout(heading, 1)
+        edition = label("Niro Desk   /   ULTRA", "splashEdition")
+        edition.setLayoutDirection(Qt.LayoutDirection.LeftToRight)
+        row.addWidget(edition)
+        body.addLayout(row, 1)
+        reduced = QSettings().value("ui/reducedMotion", not bool(self.style().styleHint(QStyle.StyleHint.SH_Widget_Animate)), bool)
+        if not reduced:
+            bar = QProgressBar()
+            bar.setRange(0, 0)
+            bar.setAccessibleName(translate(language, "startup"))
+            bar.setTextVisible(False)
+            bar.setFixedHeight(4)
+            body.addWidget(bar)
         screen = QApplication.primaryScreen().availableGeometry()
         self.move(screen.center() - self.rect().center())
 
@@ -350,7 +379,7 @@ def _self_test(app, system_font, output):
         assert city not in {col.key for col in visible_view(local, reader).snapshot.columns}
         assert editor.supervisor == manager.key and editor.edits and not editor.writes_workbook
         assert {item.key for item in access.managed_accounts(manager)} == {manager.key, editor.key}
-        directory = OfficeStore(store)
+        directory = OfficeStore(store, account=owner)
         scope = namespace(local.snapshot)
         original_edit = next(event for event in store.audit_page(scope) if event[3] == "logged_edit")
         changes = store.audit_detail(scope, original_edit[0])["changes"]
@@ -471,6 +500,22 @@ def _self_test(app, system_font, output):
                 assert rule.value.findData("تهران") >= 0
                 rule.value.setCurrentIndex(rule.value.findData("تهران"))
                 assert window.reports.rule_values()[0].value == "تهران"
+                studio = window.reports.studio
+                window.reports.title.setText("آزمایش گزارش")
+                window.reports.selected_keys = {city, marital}
+                window.reports.order = (marital, city)
+                studio.save.click()
+                assert studio.library.currentData()
+                output_dir = studio._service().export_batch(tuple(studio.saved.values()), (".docx", ".xlsx", ".pdf"), root)
+                assert {file.suffix for file in output_dir.iterdir()} == {".docx", ".xlsx", ".pdf"}
+                from .assistant import Assistant
+                assistant = Assistant(store, reader, local, (), "fa")
+                assert assistant.ask("تعداد به تفکیک وضعیت اشتغال", today).groups == (("قطع همکاری", 1),)
+                if os.name == "nt":
+                    from .state import _protect
+                    fixture = "Niro Desk DPAPI round trip".encode()
+                    protected = _protect(fixture)
+                    assert protected != fixture and _protect(protected, decrypt=True) == fixture
 
                 window.set_page("people")
                 window.people.search_column.setCurrentIndex(window.people.search_column.findData(city))
@@ -533,6 +578,12 @@ def main() -> int:
     load_fonts()
 
     if options.self_test:
+        # Keep this test honest even on a connected build runner.
+        def block_network(event, _args):
+            if event in {"socket.connect", "socket.getaddrinfo", "socket.sendto", "socket.gethostbyname"}:
+                raise RuntimeError("Unexpected network access in offline smoke test")
+
+        sys.addaudithook(block_network)
         return _self_test(app, system_font, options.test_output)
 
     settings = QSettings()

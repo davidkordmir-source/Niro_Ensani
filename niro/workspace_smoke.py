@@ -244,7 +244,7 @@ def _check_recovery(window, root, family, task, entry, content):
     target = Store(root / "smoke-restored")
     restore_access = Access(target)
     operator = restore_access.save(Account(), "Restore fixture", "smoke-restore-auth", "admin", True, True)
-    office = OfficeStore(target)
+    office = OfficeStore(target, account=operator)
     families = FamilyStore(target)
     with BackupArchive(saved_path) as archive:
         workbook_copy = root / "recovery-copy.xlsx"
@@ -272,6 +272,18 @@ def _check_recovery(window, root, family, task, entry, content):
 
 def smoke_workspace(app, window, root, today):
     """Check all six local workflow tools using the application's synthetic test profile."""
+    from .assistant_ui import AssistantDialog
+
+    def ask(dialog):
+        dialog.question.setText("گزارش وضعیت اشتغال قطع همکاری")
+        dialog.submit.click()
+        _wait_for(lambda: not dialog.busy, "Assistant did not respond")
+        assert dialog.answer.count == 1
+        dialog.prepare.click()
+
+    window.set_page("dashboard", animate=False)
+    _visit_dialog(app, window.dashboard.assistant.click, AssistantDialog, ask)
+    assert window.page_key == "reports" and len(window.reports.rule_values()) == 1
     family, = window.family_store.cases(window.account)
     task = _check_workdesk(app, window, today, family)
     entry, content = _check_documents(app, window, today)

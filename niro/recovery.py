@@ -15,6 +15,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from zipfile import BadZipFile, ZIP_STORED, ZipFile
 
 from . import __version__
+from .access import Access
 from .audit import details
 from .bank import SCHEMA as BANK_SCHEMA
 from .family import FamilyStore
@@ -31,10 +32,11 @@ _PREFS = "preferences.json"
 _STORAGE = "dpapi" if os.name == "nt" else "local"
 _CHUNK = 4 * 1024 * 1024
 _FORMAT = 1
-_SETTING_KEYS = frozenset(("name", "language", "theme", "font", "bank/source"))
+_SETTING_KEYS = frozenset(("name", "language", "theme", "font", "bank/source", "ui/reducedmotion"))
 _SETTING_PREFIXES = ("analytics/", "dashboard/", "formfields/", "office/")
 _SCHEMA = {
     **BANK_SCHEMA,
+    "report_templates": {"scope", "owner", "uid", "payload"},
     "overlays": {"workbook", "uid", "payload"},
     "audit": {"id", "created", "actor", "scope", "operation", "detail"},
     "accounts": {"key", "name", "role", "sensitive", "exports", "salt", "verifier"},
@@ -64,6 +66,11 @@ def can_restore_records(account):
 
 def can_restore_profile(account):
     return can_restore_records(account) and account.deletes
+
+
+def _authorize(store, account, permission):
+    with store._connection() as db:
+        _require(permission(Access.require_session(db, account)))
 
 
 def _require(allowed):
@@ -197,11 +204,17 @@ def _write_archive(source, path, snapshot=None, include_workbook=False, settings
                 if stamp(snapshot.path) != snapshot.stamp or manifest["workbook"] != snapshot.revision:
                     raise RecoveryError("source_changed")
             bundle.writestr(_MANIFEST, _protect(json.dumps(manifest, ensure_ascii=False).encode()))
+        # Do not replace an older, usable copy until the new archive has passed
+        # decryption, all payload digests, SQLite quick_check and schema checks.
+        with BackupArchive(archive):
+            pass
+        with archive.open("r+b") as output:
+            os.fsync(output.fileno())
         os.replace(archive, path)
 
 
 def make_backup(store, account, path, snapshot=None, *, include_workbook=False, settings=None):
-    _require(can_backup(account))
+    _authorize(store, account, can_backup)
     path = Path(path)
     if path.resolve().is_relative_to(store.directory.resolve()):
         raise RecoveryError("protected_destination")
@@ -212,6 +225,8 @@ def make_backup(store, account, path, snapshot=None, *, include_workbook=False, 
 
 
 def _version_parts(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,6}(?:[.][0-9]{1,6}){2}", value):
+        raise RecoveryError("invalid_backup")
     return tuple(int(part) for part in value.split("."))
 
 
@@ -263,6 +278,27 @@ class BackupArchive:
             self.close()
             raise
 
+    @classmethod
+    def open_for(cls, store, account, path):
+        _authorize(store, account, can_backup)
+        archive = cls(path)
+        try:
+            store.audit(account.name, "", "profile_backup_opened", details(location="profile_recovery"))
+            return archive
+        except BaseException:
+            archive.close()
+            raise
+
+    def export_workbook(self, store, account, path, snapshot):
+        _authorize(store, account, can_backup)
+        dest = Path(path).resolve()
+        if dest.is_relative_to(store.directory.resolve()):
+            raise RecoveryError("protected_destination")
+        if snapshot and (dest == snapshot.path.resolve() or dest.exists() and dest.samefile(snapshot.path)):
+            raise RecoveryError("cannot_overwrite_source")
+        self.copy_workbook(dest)
+        store.audit(account.name, "", "profile_backup_extracted", details(location="profile_recovery"))
+
     def close(self):
         self._workspace.cleanup()
 
@@ -298,7 +334,7 @@ def pending_restore(root):
 
 
 def stage_profile_restore(store, account, archive):
-    _require(can_restore_profile(account))
+    _authorize(store, account, can_restore_profile)
     pending = store.directory / _PENDING
     if pending.exists():
         raise RecoveryError("restore_pending")
@@ -306,6 +342,10 @@ def stage_profile_restore(store, account, archive):
         staged = Path(directory) / "pending"
         staged.mkdir(mode=0o700)
         _copy_db(archive.database, staged / _PROFILE)
+        # Write the event to the incoming profile so it survives the swap.
+        with closing(sqlite3.connect(staged / _PROFILE)) as incoming, incoming:
+            incoming.execute("PRAGMA trusted_schema=OFF")
+            store.write_audit(incoming, account.name, "", "profile_replaced", details(location="profile_recovery"))
         if archive.settings is not None:
             value = json.dumps(_check_settings(archive.settings), ensure_ascii=False).encode()
             (staged / _PREFS).write_bytes(_protect(value))
@@ -375,7 +415,7 @@ def _restore_linked_tasks(source, destination, scopes):
 
 def restore_employee(store, account, archive, scope, people, person):
     """Restore missing local office entries already scoped to a matching employee."""
-    _require(can_restore_records(account))
+    _authorize(store, account, can_restore_records)
     if pending_restore(store.directory):
         raise RecoveryError("restore_pending")
     if archive.scope != scope or not scope:
@@ -387,6 +427,7 @@ def restore_employee(store, account, archive, scope, people, person):
     placeholders = ",".join("?" for _ in tokens)
     with _reader(archive.database) as source, store._connection() as destination:
         destination.execute("BEGIN IMMEDIATE")
+        Access.require_session(destination, account)
         inserted = 0
         if _has_table(source, "office"):
             rows = source.execute(
@@ -403,7 +444,7 @@ def restore_employee(store, account, archive, scope, people, person):
 
 def restore_family(store, account, archive, case_key):
     """Restore a missing family and payslips from the archive as one transaction."""
-    _require(can_restore_records(account))
+    _authorize(store, account, can_restore_records)
     if pending_restore(store.directory):
         raise RecoveryError("restore_pending")
     with _reader(archive.database) as source, store._connection() as destination:
@@ -414,6 +455,7 @@ def restore_family(store, account, archive, case_key):
         if row is None:
             raise RecoveryError("family_missing")
         destination.execute("BEGIN IMMEDIATE")
+        Access.require_session(destination, account)
         case = FamilyStore._decode(*row)
         identity = case.fields.get("national_id")
         existing = destination.execute("SELECT case_key, revision, payload FROM family_cases")

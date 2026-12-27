@@ -6,7 +6,7 @@ from pathlib import Path
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QPalette
 
 ASSETS = Path(__file__).parent / "assets"
-DEFAULT_THEME = "desk_studio"
+DEFAULT_THEME = "ultra"
 FONT_NAMES = {
     "vazir": "Vazirmatn",
     "estedad": "Estedad",
@@ -96,6 +96,21 @@ class Palette:
 
 THEMES = {
     DEFAULT_THEME: Palette(
+        "#f2f4fb", "#ffffff", "#f7f8fe", "#dce1f0", "#1a203f", "#556081", "#5045b4", "#3b308f", "#edeaff",
+        "#171c40", "#343365", "#fafaff", "#cbcdec", "#181c42", "#32346b", "#e7e8ff",
+        "#76e5d7", "#0b746b", "#ae433e",
+        graphic=GraphicDesign(
+            "horizon", (0, 0, 2400, 400), "#ffffff", "#90f4e3", "#292957", "#6556dd", "#40379c",
+            (
+                CountColors("#fdfcff", "#eeebff", "#231d59", "#5944bf"),
+                CountColors("#fbfffe", "#e1f7f3", "#0d4350", "#00776e"),
+                CountColors("#fffefd", "#fff0e9", "#5f3341", "#bf5243"),
+            ),
+            ("#008075", "#cc5543"), ("#574ac1", "#00887e", "#d06452", "#307bbf", "#a94c98", "#b98118"),
+            full_bleed=True,
+        ),
+    ),
+    "desk_studio": Palette(
         "#ecf2f9", "#ffffff", "#f4f7fb", "#d4dfed", "#172a45", "#536984", "#185d83", "#134968", "#e0eef6",
         "#132641", "#234462", "#eef9ff", "#b8d0e8", "#081525", "#0b2939", "#d6e9f5",
         "#94f1de", "#136759", "#934d3e",
@@ -454,5 +469,31 @@ def style(p: Palette) -> str:
         QLabel#showcaseTitle {{ color: {design.hero_ink}; font-size: 34px; font-weight: 700; }}
         QLabel#showcaseLead {{ color: {p.hero_secondary}; }}
         QLabel#heroTitle {{ color: {design.hero_ink}; }}
+        """
+    if p == THEMES[DEFAULT_THEME]:
+        rules += f"""
+        QFrame#workspaceChrome {{ background: {linear_fill(p.sidebar, "#302d60")}; border: none; }}
+        QFrame#deskTabBar {{ background: {p.surface}; border: none; border-bottom: 1px solid {p.line}; }}
+        QPushButton#deskTab:hover {{ background: {p.raised}; }}
+        QPushButton#deskTab:checked {{ background: {p.soft}; border-color: {p.soft}; }}
+        QPushButton#deskTab:focus {{ border-color: {p.accent}; }}
+        QLabel#deskBrand {{ color: {p.sidebar_text}; }}
+        QLabel#ultraEdition {{ color: {p.mint}; font-size: 11px; font-weight: 700; }}
+        QPushButton#deskSearch, QPushButton#deskLanguage {{
+            background: rgba(235,236,255,21); border-color: rgba(235,236,255,42); color: {p.sidebar_text};
+        }}
+        QPushButton#deskSearch:hover, QPushButton#deskLanguage:hover {{ background: {p.sidebar_hover}; }}
+        QPushButton#deskSource {{ background: #e0f9f4; color: #0c544f; border-color: #e0f9f4; }}
+        QPushButton#deskSource:hover {{ background: #f0fffa; }}
+        QPushButton#deskSource:disabled {{ background: {p.sidebar_hover}; color: {p.sidebar_muted}; border-color: {p.sidebar_hover}; }}
+        QPushButton#deskLanguage:focus, QPushButton#deskSearch:focus, QPushButton#deskSource:focus {{
+            border: 2px solid {p.mint}; padding: 7px 12px;
+        }}
+        QPushButton#primary {{ background: {linear_fill("#5e50cc", p.accent)}; }}
+        QPushButton#primary:hover {{ background: {p.accent_hover}; }}
+        QPushButton#primary:focus {{ border: 2px solid {p.text}; padding: 7px 12px; }}
+        QPushButton#primary:disabled {{ background: {p.raised}; color: {p.muted}; border-color: {p.line}; }}
+        QFrame#surface, QFrame#recordHeader {{ border-radius: 16px; }}
+        QHeaderView::section {{ background: #f2f3fc; color: #404772; font-weight: 600; }}
         """
     return rules

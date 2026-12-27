@@ -28,6 +28,14 @@ jobs:
             echo "::error title=Workbook and report checks::$(tail -12 "$log" | paste -sd ' ' -)"
             exit 1
           fi
+      - name: Check upgrade from v3.5.1
+        shell: bash
+        run: |
+          baseline=a176980673cd6438a2c24443c1dded60a54a2c27
+          git fetch --no-tags --depth=1 origin "$baseline"
+          mkdir "$RUNNER_TEMP/niro-v351"
+          git archive "$baseline" | tar -xf - -C "$RUNNER_TEMP/niro-v351"
+          python tests/upgrade_check.py "$RUNNER_TEMP/niro-v351"
       - name: Prepare the pinned x64 NSIS toolchain
         run: |
           mkdir -p "$RUNNER_TEMP/niro-nsis"
@@ -124,7 +132,13 @@ jobs:
             } until ($ui -or (Get-Date) -gt $deadline)
             if (!$ui -or !$ui.Responding) { throw "Installed shortcut did not open the main window" }
             Write-Output "Desktop shortcut opened a responsive Niro Desk window."
-            if (!$ui.CloseMainWindow() -or !$ui.WaitForExit(20000) -or $ui.ExitCode -ne 0) { throw "App failed to close cleanly" }
+            # Keep a process handle alive so .NET can read the exit status
+            # even if the shortcut's child exits before WaitForExit runs.
+            $processHandle = $ui.Handle
+            if (!$ui.CloseMainWindow()) { throw "Cannot request window close" }
+            if (!$ui.WaitForExit(20000)) { throw "Desktop app did not exit within 20 seconds" }
+            if ($ui.ExitCode -ne 0) { throw "Desktop process exit code = $($ui.ExitCode)" }
+            Write-Output "Desktop app closed cleanly."
             $runtime = Join-Path $root 'app/python.exe'
             & $runtime -I -B (Join-Path $root 'app/niro/workbook_wizard.py') --self-test
             if ($LASTEXITCODE -ne 0) { throw "Tkinter connection wizard failed with exit code $LASTEXITCODE" }

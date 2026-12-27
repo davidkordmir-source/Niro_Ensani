@@ -10,10 +10,11 @@ from PySide6.QtWidgets import (
 
 from .filters import NO_VALUE, Rule
 from .locale import number, translate
+from .report_studio import ColumnComposer, StudioControls
 from .theme import FONT_NAMES, THEMES, interface_font
 from .visuals import preview_icon
 from .widgets import (
-    ColumnsDialog, ComboBox, DistinctValuesCombo, ElidedLabel, Metric, RuleEditor, TablePanel, button, card, field,
+    ComboBox, DistinctValuesCombo, ElidedLabel, Metric, RuleEditor, TablePanel, button, card, field,
     fill_options, icon, label, row_layout, section_header,
 )
 from .workbook import is_companion
@@ -291,6 +292,7 @@ class ReportPage(QWidget):
         self.columns = ()
         self.distinct_values = {}
         self.selected_keys = None
+        self.order = ()
         self.editors = []
         self.can_export = True
         self.export_busy = False
@@ -320,19 +322,23 @@ class ReportPage(QWidget):
         layout.addWidget(workspace, 1)
         editor_scroll = QScrollArea()
         editor_scroll.setWidgetResizable(True)
-        editor_scroll.setMinimumWidth(332)
+        editor_scroll.setMinimumWidth(348)
         editor_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         filters, body = card()
-        body.addWidget(label(self.t("desk_report_setup"), "sectionTitle"))
+        body.addWidget(label("قالب‌های من" if language == "fa" else "My templates", "sectionTitle"))
         self.title = QLineEdit()
         self.title.setMaxLength(160)
         self.title.setPlaceholderText(self.t("report_default"))
         self.column_button = button(self.t("choose_columns"))
         self.column_button.clicked.connect(self.choose_columns)
         self.style = ComboBox()
-        fill_options(self.style, [(key, self.t(key)) for key in ("formal", "modern")])
+        fill_options(self.style, [("aurora", "شفق" if language == "fa" else "Aurora"),
+                                  ("formal", self.t("formal")), ("modern", self.t("modern"))])
         self.format = ComboBox()
-        fill_options(self.format, [("." + key, self.t(key)) for key in ("xlsx", "docx", "pptx", "csv")])
+        fill_options(self.format, [("." + key, self.t(key).split(" (")[0]) for key in ("xlsx", "docx", "pdf", "pptx", "csv")])
+        for option in (self.style, self.format):
+            option.setSizeAdjustPolicy(ComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            option.setMinimumContentsLength(5)
         field(body, self.t("report_name"), self.title, 0)
         field(body, self.t("report_columns"), self.column_button, 0)
         output = row_layout(10)
@@ -385,15 +391,24 @@ class ReportPage(QWidget):
         workspace.addWidget(preview)
         workspace.setStretchFactor(0, 0)
         workspace.setStretchFactor(1, 1)
-        workspace.setSizes([379, 900])
+        workspace.setSizes([390, 900])
+        self.studio = StudioControls(self, body, header_layout, inside)
         self.recolor(palette)
         self.update_column_button()
+
+    def bind_studio(self, window):
+        self.studio.window = window
+
+    def sync_studio(self):
+        self.studio.sync()
 
     def add_rule(self, rule=None, notify=True):
         if not self.columns:
             return
         item = RuleEditor(self.language, self.columns, rule, self.distinct_values)
         item.recolor(self.palette)
+        for option in (item.columns, item.operators):
+            option.setMinimumContentsLength(5)
         item.changed.connect(self.rules_changed)
         item.removed.connect(lambda: self.remove_rule(item))
         self.editors.append(item)
@@ -416,6 +431,8 @@ class ReportPage(QWidget):
 
     def rules_error(self):
         keys = {column.key for column in self.columns}
+        if self.selected_keys and not self.selected_keys <= keys:
+            return "missing_column"
         for rule in self.rule_values():
             if rule.key not in keys:
                 return "missing_rule_column"
@@ -451,19 +468,23 @@ class ReportPage(QWidget):
 
     def projection(self):
         chosen = self.choices()
-        indexes = tuple(index for index, column in enumerate(self.columns) if column.key in chosen)
+        positions = {column.key: index for index, column in enumerate(self.columns)}
+        ordered = dict.fromkeys((*self.order, *positions))
+        indexes = tuple(positions[key] for key in ordered if key in chosen)
         return tuple(self.columns[i] for i in indexes), indexes
 
     def choose_columns(self):
-        dialog = ColumnsDialog(self, self.language, self.columns, self.choices())
-        if dialog.exec() == dialog.DialogCode.Accepted:
-            chosen = dialog.keys()
-            self.selected_keys = None if chosen == {column.key for column in self.columns} else chosen
+        dialog = ColumnComposer(self)
+        if dialog.exec() == dialog.DialogCode.Accepted and dialog.columns == self.columns:
+            self.order = dialog.keys()
+            self.selected_keys = set(self.order)
             self.update_column_button()
             self.rules_changed.emit()
+        dialog.deleteLater()
 
     def set_busy(self, busy):
         self.export_busy = busy
+        self.studio.update_buttons()
         self.export_button.setEnabled(self.can_export and self.report_ready and not busy)
         self.export_button.setText(self.t("working_export" if busy else "export"))
 
@@ -477,6 +498,7 @@ class ReportPage(QWidget):
         self.hint.setVisible(connected and (not chosen or bool(error)))
         self.hint.setText(self.t(error or "select_columns_error"))
         self.report_ready = connected and bool(chosen) and not error
+        self.studio.update_buttons()
         self.export_button.setEnabled(self.can_export and self.report_ready and not self.export_busy)
         self.preview_button.setEnabled(self.report_ready and not self.preview_busy)
         empty = "no_source" if not connected else "select_columns_error" if not chosen else "no_report"
@@ -496,6 +518,7 @@ class ReportPage(QWidget):
         for rule in self.editors:
             rule.recolor(palette)
         self.table.recolor(palette)
+        self.studio.recolor()
 
 
 class _GraphicGallery(QWidget):

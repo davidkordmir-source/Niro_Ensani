@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from PySide6.QtCore import QDate
 
+from .access import Access, Account
 from .audit import details, field_changes, message
 from .record_fields import date_from_text, is_date_column
 from .state import _protect
@@ -119,11 +120,14 @@ class Entry:
     day: str
     data: dict
     key: str = field(default_factory=lambda: uuid4().hex)
+    # Derived from SQLite without loading the file. Older entries did not always store a filename.
+    has_attachment: bool | None = field(default=None, compare=False)
 
 
 class OfficeStore:
-    def __init__(self, store):
+    def __init__(self, store, *, account=None):
         self.store = store
+        self._account = account
         with store._connection() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS office (
                 scope TEXT NOT NULL, kind TEXT NOT NULL, subject TEXT NOT NULL, entry_key TEXT NOT NULL,
@@ -132,9 +136,27 @@ class OfficeStore:
             ) WITHOUT ROWID""")
             db.execute("CREATE INDEX IF NOT EXISTS office_dates ON office(scope, kind, day)")
 
+    def _authorize(self, db, permission="sees_sensitive"):
+        # Resolve the current account within the transaction. An unnamed local profile
+        # is valid only until the first administrator has been configured.
+        actor = self._account() if callable(self._account) else self._account
+        try:
+            current = Access.require_session(db, actor if self._account is not None else Account())
+        except PermissionError as error:
+            raise WorkbookError("access_denied") from error
+        if not current or not current.sees_sensitive or not getattr(current, permission):
+            raise WorkbookError("access_denied")
+        return current
+
+    def require_access(self):
+        with self.store._connection() as db:
+            return self._authorize(db)
+
     def entries(self, scope, kind, people=None, start="", end="9999-12-31"):
         with self.store._connection() as db:
-            query = """SELECT subject, entry_key, day, data FROM office
+            db.execute("BEGIN")
+            self._authorize(db)
+            query = """SELECT subject, entry_key, day, data, attachment IS NOT NULL FROM office
                 WHERE scope=? AND kind=? AND day BETWEEN ? AND ?"""
             args = [scope, kind, start, end]
             if people is not None and len(people) <= 500:
@@ -143,8 +165,8 @@ class OfficeStore:
                 query += " AND subject IN (" + ",".join("?" for _ in people) + ")"
                 args.extend(people)
             cursor = db.execute(query + " ORDER BY day DESC, entry_key DESC", args)
-            return tuple(Entry(kind, subject, day, json.loads(_protect(data, decrypt=True)), key)
-                         for subject, key, day, data in cursor if people is None or subject in people)
+            return tuple(Entry(kind, subject, day, json.loads(_protect(data, decrypt=True)), key, bool(has_file))
+                         for subject, key, day, data, has_file in cursor if people is None or subject in people)
 
     def save(self, scope, entries, actor, action, detail="", *, attachment=None, subjects=None, baseline=None):
         if not entries:
@@ -154,6 +176,7 @@ class OfficeStore:
         changes = []
         with self.store._connection() as db:
             db.execute("BEGIN IMMEDIATE")
+            actor = self._authorize(db, "edits").name or actor
             for item in entries:
                 identity = scope, item.kind, item.subject, item.key
                 saved = self._saved(db, identity)
@@ -170,19 +193,68 @@ class OfficeStore:
                     ON CONFLICT(scope,kind,subject,entry_key) DO UPDATE SET
                     day=excluded.day, data=excluded.data, attachment=coalesce(excluded.attachment,office.attachment)""",
                     (*identity, item.day, _protect(json.dumps(item.data, ensure_ascii=False).encode()), content))
-            self.store.write_audit(db, actor, scope, action, details(changes, location="scope_local", note=detail))
+            payload = details(changes, location="scope_local", note=detail)
+            if len(entries) == 1 and entries[0].kind in ("profile", "photo", "birthday_relative"):
+                payload["profile_token"] = entries[0].subject
+            self.store.write_audit(db, actor, scope, action, payload)
 
     def remove(self, scope, entry, actor, action, *, subject=""):
         identity = scope, entry.kind, entry.subject, entry.key
         with self.store._connection() as db:
             db.execute("BEGIN IMMEDIATE")
+            actor = self._authorize(db, "deletes").name or actor
             saved = self._saved(db, identity)
             if not saved:
                 return
             db.execute("DELETE FROM office WHERE scope=? AND kind=? AND subject=? AND entry_key=?",
                        identity)
             changes = field_changes(subject or entry.subject, _entry_values(entry.kind, *saved), {})
-            self.store.write_audit(db, actor, scope, action, details(changes, location="scope_local"))
+            payload = details(changes, location="scope_local")
+            if entry.kind in ("profile", "photo", "birthday_relative"):
+                payload["profile_token"] = entry.subject
+            self.store.write_audit(db, actor, scope, action, payload)
+
+    def open_profile(self, scope, tokens, actor):
+        """Record one intentional profile view, never background reminders or file contents."""
+        with self.store._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = self._authorize(db)
+            payload = details(location="dossiers")
+            if tokens:
+                payload["profile_token"] = tokens[0]
+            self.store.write_audit(db, current.name or actor, scope, "dossier_opened", payload)
+        people = set(tokens)
+        photos = self.entries(scope, "photo", people)
+        image = self.attachment(scope, photos[0]) if len(photos) == 1 else None
+        return self.entries(scope, "profile", people), image, self.entries(scope, "birthday_relative", people)
+
+    def profile_changes(self, scope, tokens, labels, *, before=None, limit=250):
+        """Read a bounded page of the local audit, without crossing account or bank boundaries.
+
+        Version 3.5.1 stored display subjects only. Match those records by exact unique
+        coded labels, never by name alone, a row number or a substring.
+        """
+        rows = []
+        with self.store._connection() as db:
+            db.execute("BEGIN")
+            self._authorize(db, "reviews_history")
+            events = db.execute("""SELECT id, created, actor, operation, detail FROM audit
+                WHERE scope=? AND id < ? AND operation IN
+                ('dossier_saved','dossier_removed','birthday_relative_saved','birthday_relative_removed',
+                 'logged_edit','logged_add','logged_restore','batch_saved','logged_reset')
+                ORDER BY id DESC LIMIT ?""", (scope, before if before is not None else 2**63 - 1, limit + 1))
+            for index, (key, when, actor, operation, data) in enumerate(events):
+                if index == limit:
+                    return tuple(rows), key + 1
+                payload = json.loads(_protect(data, decrypt=True))
+                if not isinstance(payload, dict):
+                    continue
+                token = payload.get("profile_token")
+                for subject, field, previous, current in payload.get("changes", ()):
+                    linked = token in tokens if token else isinstance(subject, str) and subject in labels
+                    if linked:
+                        rows.append((when, actor, operation, field, previous, current))
+        return tuple(rows), None
 
     @staticmethod
     def _saved(db, identity):
@@ -192,6 +264,8 @@ class OfficeStore:
 
     def attachment(self, scope, entry):
         with self.store._connection() as db:
+            db.execute("BEGIN")
+            self._authorize(db, "sees_sensitive" if entry.kind == "photo" else "exports")
             row = db.execute("SELECT attachment FROM office WHERE scope=? AND kind=? AND subject=? AND entry_key=?",
                              (scope, entry.kind, entry.subject, entry.key)).fetchone()
         if not row or row[0] is None:
@@ -214,25 +288,40 @@ class Reminder:
     due: str
     reference: str
     kind: str = "reminder"
+    missing_file: str = ""
+    column: str = ""
 
 
-def reminders(view, staff, events, today, lead, date_columns, required):
+def has_file(event):
+    return event.has_attachment if event.has_attachment is not None else bool(event.data.get("file"))
+
+
+def reminders(view, staff, events, today, lead, date_columns, required, required_files=()):
     limit = today.addDays(lead)
     since = tuple((i, column) for i, column in enumerate(view.snapshot.columns) if column.key in date_columns)
     mandatory = tuple((i, column) for i, column in enumerate(view.snapshot.columns) if column.key in required)
     counts = Counter(key for person in staff for key in person.tokens)
     people = {key: person for person in staff for key in person.tokens if counts[key] == 1}
+    # Per-account choices require at least one actual attachment of a chosen type.
+    # An ambiguous token must never satisfy another person's requirement.
+    events = tuple(events)
+    expected = frozenset(required_files) & {"document", "contract"}
+    attached = {(people[event.subject].ref, event.data["type"]) for event in events
+                if event.subject in people and event.data.get("type") in expected and has_file(event)}
     notices = []
     for person in staff:
+        for kind in sorted(expected):
+            if (person.ref, kind) not in attached:
+                notices.append(Reminder(person, "", "", _digest("missing-file", kind), missing_file=kind))
         for i, column in since:
             day = date_from_text(person.values[i])
             if day.isValid() and day <= limit:
                 title = normalize(column.label)
                 kind = "contract" if "قرارداد" in title or "contract" in title else "reminder"
-                notices.append(Reminder(person, column.label, iso_day(day), _digest("column", column.key), kind))
+                notices.append(Reminder(person, column.label, iso_day(day), _digest("column", column.key), kind, column=column.key))
         for i, column in mandatory:
             if not person.values[i].strip():
-                notices.append(Reminder(person, column.label, "", _digest("required", column.key)))
+                notices.append(Reminder(person, column.label, "", _digest("required", column.key), column=column.key))
     for event in events:
         due = date_from_text(event.data.get("due", ""))
         person = people.get(event.subject)

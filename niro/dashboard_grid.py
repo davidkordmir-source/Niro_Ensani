@@ -1,5 +1,6 @@
 """A persistent, snap-to-grid layout for dashboard cards."""
 
+from collections import deque
 from dataclasses import dataclass
 
 from PySide6.QtCore import QRect, Qt, Signal
@@ -9,7 +10,7 @@ from .locale import translate
 
 
 COLUMNS = 12
-ROW_PITCH = 64
+ROW_PITCH = 51
 GAP = 11
 MAX_ROWS = 4096
 
@@ -116,7 +117,11 @@ class _Grip(QPushButton):
             Qt.Key.Key_Left: (-1, 0), Qt.Key.Key_Right: (1, 0),
             Qt.Key.Key_Up: (0, -1), Qt.Key.Key_Down: (0, 1),
         }
-        if event.key() in shifts:
+        if event.key() == Qt.Key.Key_Escape and self.active:
+            self.active = False
+            self.board.cancel_drag()
+            event.accept()
+        elif event.key() in shifts:
             self.board.adjust(self.key, *shifts[event.key()], resize=self.resizes)
             event.accept()
         else:
@@ -146,10 +151,13 @@ class _TileFrame(QWidget):
 
 class DashboardGrid(QWidget):
     changed = Signal(dict)
+    undo_available = Signal(bool)
 
     def __init__(self, language):
         super().__init__()
         self.t = lambda key: translate(language, key)
+        self.rtl = language == "fa"
+        self.history = deque(maxlen=32)
         self.frames = {}
         self.defaults = {}
         self.minimums = {}
@@ -164,6 +172,10 @@ class DashboardGrid(QWidget):
 
     def set_cards(self, cards):
         keys = set(cards)
+        if keys != set(self.frames):
+            self.cancel_drag()
+            self.history.clear()
+            self.undo_available.emit(False)
         for key in self.frames.keys() - keys:
             frame = self.frames.pop(key)
             frame.hide()
@@ -180,19 +192,44 @@ class DashboardGrid(QWidget):
         self.reflow()
 
     def set_saved(self, positions):
+        self.cancel_drag()
+        self.history.clear()
+        self.undo_available.emit(False)
         self.saved = positions.copy()
         self.positions = arrange(self.defaults, self.saved, self.minimums)
         self.reflow()
 
     def clear(self, chart_only=False):
         retained = {key: tile for key, tile in self.saved.items() if chart_only and not key.startswith("field:")}
-        self.set_saved(retained)
-        self.changed.emit(self.saved)
+        if chart_only:
+            self.set_saved(retained)
+        elif self.saved != retained:
+            self._remember()
+            self.saved = retained
+            self.positions = arrange(self.defaults, self.saved, self.minimums)
+            self.reflow()
+        self.changed.emit(self.saved.copy())
+
+    def _remember(self):
+        self.history.append(self.saved.copy())
+        self.undo_available.emit(True)
+
+    def undo(self):
+        if self.history:
+            self.cancel_drag()
+            self.saved = self.history.pop()
+            self.positions = arrange(self.defaults, self.saved, self.minimums)
+            self.reflow()
+            self.changed.emit(self.saved.copy())
+            self.undo_available.emit(bool(self.history))
+
+    def cancel_drag(self):
+        self.drag = None
+        self.marker.hide()
 
     def set_editing(self, enabled):
         self.editing = enabled
-        self.drag = None
-        self.marker.hide()
+        self.cancel_drag()
         for frame in self.frames.values():
             frame.tools.setVisible(enabled)
         self.reflow()
@@ -202,14 +239,39 @@ class DashboardGrid(QWidget):
 
     def _geometry(self, tile):
         pitch = self._pitch()
-        return QRect(round(tile.x * pitch), tile.y * ROW_PITCH,
+        return QRect(round(tile.x * pitch), tile.y * self.row_pitch,
                      max(1, round((tile.x + tile.width) * pitch) - round(tile.x * pitch) - GAP),
-                     tile.height * ROW_PITCH - GAP)
+                     tile.height * self.row_pitch - GAP)
+
+    def _display_tiles(self):
+        # Reflow cramped charts in reading order without overwriting the user's grid.
+        if self.editing or self.width() >= 880:
+            return self.positions
+        placements = {}
+        row = 0
+        order = sorted(self.positions.items(), key=lambda item: (
+            item[1].y, -item[1].x if self.rtl else item[1].x))
+        for key, tile in order:
+            if key.startswith("metric:") and self.width() >= 705 and tile.width >= 4:
+                candidate = tile
+            else:
+                candidate = Tile(0, row, COLUMNS, tile.height)
+            placed = next_open(candidate, placements.values())
+            placements[key] = placed
+            row = max(row, placed.y + placed.height)
+        return placements
 
     def reflow(self):
-        rows = max((tile.y + tile.height for tile in self.positions.values()), default=0)
-        self.setMinimumHeight((rows + (3 if self.editing else 0)) * ROW_PITCH)
-        for key, tile in self.positions.items():
+        self.row_pitch = ROW_PITCH + (18 if self.editing else 0)
+        placements = self._display_tiles()
+        for key, tile in placements.items():
+            frame = self.frames[key]
+            width = self._geometry(tile).width()
+            height = max(frame.minimumSizeHint().height(), frame.layout().minimumHeightForWidth(width))
+            self.row_pitch = max(self.row_pitch, (height + GAP + tile.height - 1) // tile.height)
+        rows = max((tile.y + tile.height for tile in placements.values()), default=0)
+        self.setMinimumHeight((rows + (3 if self.editing else 0)) * self.row_pitch)
+        for key, tile in placements.items():
             self.frames[key].setGeometry(self._geometry(tile))
 
     def resizeEvent(self, event):
@@ -237,7 +299,7 @@ class DashboardGrid(QWidget):
             return None
         key, origin, start, resize = self.drag
         delta = point - origin
-        tile = self._adjusted(key, start, round(delta.x() / self._pitch()), round(delta.y() / ROW_PITCH), resize)
+        tile = self._adjusted(key, start, round(delta.x() / self._pitch()), round(delta.y() / self.row_pitch), resize)
         self.marker.setGeometry(self._geometry(tile))
         self.marker.raise_()
         self.marker.show()
@@ -255,6 +317,7 @@ class DashboardGrid(QWidget):
     def _apply(self, key, destination, resize):
         if self.positions[key] == destination:
             return
+        self._remember()
         self.positions = move_tile(self.positions, key, destination, resize=resize)
         self.saved.update({name: tile.values() for name, tile in self.positions.items()})
         self.reflow()

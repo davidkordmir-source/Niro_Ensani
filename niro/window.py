@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 
 from . import __version__
 from .access import Access, Account, visible_view
+from .assistant_ui import AssistantDialog
 from .access_ui import AccountsDialog, AuditDialog, PasswordDialog
 from .attendance_page import AttendanceDialog, AttendancePage
 from .bank import PersonnelBank
@@ -42,7 +43,6 @@ from .office_ui import (
 )
 from .pages import PeoplePage, ReportPage, SettingsPage
 from .record_fields import DEFAULT_COMBO_COLUMNS
-from .reports import Report, export
 from .schema import PROFILE_SHEET
 from .state import Store, namespace
 from .task_ui import TasksDialog
@@ -107,7 +107,7 @@ class Window(QMainWindow):
         self.bank = PersonnelBank(store)
         self.access = access if access else Access(store)
         self.account = account if account else Account()
-        self.office_store = OfficeStore(store)
+        self.office_store = OfficeStore(store, account=lambda: self.account)
         self.family_store = FamilyStore(store)
         self.task_store = TaskStore(store, self.access)
         self.settings = settings
@@ -130,7 +130,7 @@ class Window(QMainWindow):
         self.last_read = None
         self.problem = ""
         self.status = "disconnected"
-        self.page_key = "workdesk" if self.account.sees_sensitive else "dashboard"
+        self.page_key = "dashboard"
         self.workdesk_calendar = ()
         self.record_dialog = None
         self.catalog = {}
@@ -162,6 +162,7 @@ class Window(QMainWindow):
         self.bus = TaskBus(self)
         self.desktop_tools = DesktopTools(self)
         QShortcut(QKeySequence("Ctrl+K"), self).activated.connect(self.open_commands)
+        QShortcut(QKeySequence("Ctrl+J"), self).activated.connect(self.open_phrase)
         self.audit_error.connect(self._notify_audit_error, Qt.ConnectionType.QueuedConnection)
         self.filter_timer = QTimer(self)
         self.filter_timer.setSingleShot(True)
@@ -215,7 +216,7 @@ class Window(QMainWindow):
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
         page_keys = (
-            key for key in ("workdesk", "dashboard", "people", "martyrs", "analytics", "office", "attendance", "reports", "settings")
+            key for key in ("dashboard", "workdesk", "people", "martyrs", "analytics", "office", "attendance", "reports", "settings")
             if self.account.sees_sensitive or key not in ("workdesk", "martyrs", "analytics", "attendance")
         )
         self.chrome = WorkspaceChrome(self.language, page_keys)
@@ -230,11 +231,12 @@ class Window(QMainWindow):
 
         self.stack = QStackedWidget()
         self.pages = {}
-        self.dashboard = DashboardPage(self.language, self.colors)
+        self.dashboard = DashboardPage(self.language, self.colors, self.settings)
         self.analytics = AnalyticsPage(self.language, self.colors, self.settings)
         self.people = PeoplePage(self.language, self.colors)
         self.attendance = AttendancePage(self.language, self.colors)
         self.reports = ReportPage(self.language, self.colors)
+        self.reports.bind_studio(self)
         self.office_page = OfficePage(self)
         self.options = SettingsPage(self.language, self.colors, self.font_key, self.theme, self.display_name, self.system_font)
         for key, page in (
@@ -287,6 +289,7 @@ class Window(QMainWindow):
         self.dashboard.selection_cleared.connect(self._clear_chart_selection)
         self.dashboard.open_selection.connect(self._open_chart_results)
         self.dashboard.meeting_requested.connect(self.export_meeting)
+        self.dashboard.assistant_requested.connect(self.open_phrase)
         self.dashboard.open_source.connect(self.choose_file)
         self.dashboard.open_personnel.connect(lambda: self.set_page("people"))
         self.people.connect_source.connect(self.choose_file)
@@ -384,7 +387,7 @@ class Window(QMainWindow):
             target.reload()
         if key == "workdesk":
             target.reload()
-        if changed and animate and self.isVisible():
+        if changed and animate and self.isVisible() and not self.dashboard.reduced_motion():
             effect = QGraphicsOpacityEffect(target)
             effect.setOpacity(0.78)
             target.setGraphicsEffect(effect)
@@ -409,7 +412,7 @@ class Window(QMainWindow):
     def _update_name(self):
         title = self.display_name or self.t("default_name")
         self.chrome.name.setText(title)
-        self.setWindowTitle(title + " · " + self.t("product"))
+        self.setWindowTitle(f"{title} · {self.t('product')} · Ultra {__version__}")
         QApplication.instance().setApplicationDisplayName(title)
         self.options.name.setPlaceholderText(title)
 
@@ -427,7 +430,7 @@ class Window(QMainWindow):
         analysis_person = self.analytics.person.currentData()
         attendance_filter = self.attendance.search.text(), self.attendance.status.currentData()
         plan = (self.reports.title.text(), self.reports.style.currentData(), self.reports.format.currentData(),
-                self.reports.combine.currentData(), self.reports.selected_keys, self.reports.rule_values())
+                self.reports.combine.currentData(), self.reports.selected_keys, self.reports.order, self.reports.rule_values())
         self.language = value
         self.settings.setValue("language", value)
         self._style_app()
@@ -439,12 +442,13 @@ class Window(QMainWindow):
         self.analytics.person.setCurrentIndex(max(0, self.analytics.person.findData(analysis_person)))
         self.attendance.search.setText(attendance_filter[0])
         self.attendance.status.setCurrentIndex(max(0, self.attendance.status.findData(attendance_filter[1])))
-        title, layout_style, extension, any_rule, keys, rules = plan
+        title, layout_style, extension, any_rule, keys, order, rules = plan
         self.reports.title.setText(title)
         self.reports.style.setCurrentIndex(self.reports.style.findData(layout_style))
         self.reports.format.setCurrentIndex(self.reports.format.findData(extension))
         self.reports.combine.setCurrentIndex(self.reports.combine.findData(any_rule))
         self.reports.selected_keys = keys
+        self.reports.order = order
         self.reports.update_column_button()
         for rule in rules:
             self.reports.add_rule(rule, False)
@@ -564,6 +568,7 @@ class Window(QMainWindow):
         current, _ = self._layouts(self.view)
         self.dashboard.set_card_layout(current.get("order", ()), current.get("wide", ()))
         self.dashboard.board.set_saved(self._board_settings())
+        self.dashboard.set_view(self.view, self.bus)
         self.dashboard.set_summary(self.summary)
         self._show_chart_selection()
         self.people.extra_filters.setVisible(bool(self.directory_rules))
@@ -718,6 +723,24 @@ class Window(QMainWindow):
 
     def open_phrase(self):
         if self.view and self.view.snapshot.columns:
+            assistant = AssistantDialog(self)
+            if assistant.exec() != assistant.DialogCode.Accepted:
+                return
+            if assistant.transfer == "reports":
+                answer = assistant.answer
+                page = self.reports
+                page.studio.library.setCurrentIndex(0)
+                page.title.setText(self.t("report_default"))
+                preferred = (answer.group, *(rule.key for rule in answer.rules))
+                # Begin with a narrow roster. Additional permitted columns are opt-in.
+                fields = tuple(c.key for c in self.view.snapshot.columns if group_key(c.title("en")) in
+                               {"first name", "last name", "full name", "نام و نام خانوادگی",
+                                "department", "واحد", "مدیریت", "employment status", "membership"})
+                page.order = tuple(dict.fromkeys(k for k in (*preferred, *fields) if k))
+                page.selected_keys = set(page.order)
+                page.update_column_button()
+                self.transfer_rules(answer.rules, "reports")
+                return
             dialog = PhraseDialog(self)
             if dialog.exec() == dialog.DialogCode.Accepted:
                 self.transfer_rules(dialog.rules, dialog.transfer)
@@ -754,6 +777,7 @@ class Window(QMainWindow):
         self.people.table.empty_action.setEnabled(account.controls_source)
         self.reports.can_export = account.exports
         self.reports.set_busy(self.export_busy)
+        self.reports.sync_studio()
         connect, blank = self.options.source_actions
         connect.setEnabled(account.controls_source)
         blank.setEnabled(account.controls_source and account.writes_workbook)
@@ -781,8 +805,11 @@ class Window(QMainWindow):
         try:
             value = json.loads(self.settings.value(key, "[]", str))
         except ValueError:
-            return set()
-        return {key for key in value if isinstance(key, str)} if isinstance(value, list) else set()
+            value = None
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            # A corrupt visibility preference must not expose custom sensitive fields.
+            return {column.key for column in view.snapshot.columns}
+        return set(value)
 
     def change_private_fields(self, keys):
         if self.account.controls_source and self.view:
@@ -961,14 +988,14 @@ class Window(QMainWindow):
             self.schedule_reminders()
             return
         self.reminder_busy = True
-        _, lead, dates, required = reminder_settings(self, view)
+        _, lead, dates, required, required_files = reminder_settings(self, view)
         _, birthday_lead = birthday_settings(self, view)
         scope, today = namespace(view.snapshot), QDate.currentDate()
 
         def scan():
             staff = roster(view)
             deadlines = reminders(view, staff, self.office_store.entries(scope, "profile"),
-                                  today, lead, dates, required)
+                                  today, lead, dates, required, required_files)
             birthdays = birthday_notices(view, self.office_store.entries(scope, RELATIVE_KIND), today, birthday_lead)
             return staff, deadlines, birthdays
 
@@ -976,7 +1003,8 @@ class Window(QMainWindow):
             self.reminder_busy = False
             if self.closing or not self.account.sees_sensitive:
                 return
-            if self.view is not view or today != QDate.currentDate() or birthday_lead != birthday_settings(self, view)[1]:
+            if (self.view is not view or today != QDate.currentDate() or birthday_lead != birthday_settings(self, view)[1]
+                    or (lead, dates, required, required_files) != reminder_settings(self, view)[1:]):
                 self.schedule_reminders()
             elif not error:
                 staff, items, birthdays = result
@@ -1611,42 +1639,7 @@ class Window(QMainWindow):
                                                 self.view, log), lambda _: self.notify(self.t("recovery_saved")))
 
     def export_report(self):
-        view = self.view
-        selected, projection = self.reports.projection()
-        if not view or not selected or not self.reports.complete_rules() or self.export_busy or not self.account.exports:
-            return
-        extension = self.reports.format.currentData()
-        title = self.reports.title.text().strip() or self.t("report_default")
-        rules, any_match = self.reports.rule_values(), self.reports.combine.currentData()
-        language, layout = self.language, self.reports.style.currentData()
-        file_filter = self.t(extension[1:]).replace("(" + extension, "(*" + extension)
-        folder = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
-        suggested = Path(folder) / report_filename(title, extension, "Niro-Report")
-        filename, _ = QFileDialog.getSaveFileName(self, self.t("export"), str(suggested), file_filter)
-        if not filename:
-            return
-        path = self._extension(Path(filename), extension)
-        if not self._destination_allowed(path):
-            return
-        self.export_busy = True
-        self.reports.set_busy(True)
-        self.notify(self.t("working_export"), False)
-
-        def work():
-            rows = _report_rows(view, projection, rules, any_match)
-            export(Report(title, tuple(column.title(language) for column in selected), rows, language, layout), path)
-            return len(rows)
-
-        def done(result, error):
-            self.export_busy = False
-            self.reports.set_busy(False)
-            self.notify(self._reason(error) if error else self.t("exported"))
-
-        def log(count):
-            return details(field_changes(title, {}, {"save_copy": path.name}), location="reports",
-                           note=message("audit_written_rows", count=count))
-
-        self.bus.submit(self.with_audit(work, "logged_export", view, log), done)
+        self.reports.studio.export_one()
 
     def preview_report(self):
         if self.preview_busy or self.desktop_tools.active("report"):
@@ -1664,6 +1657,8 @@ class Window(QMainWindow):
         self.notify(self.t("desk_preview_loading"), False)
 
         def prepare():
+            with self.store._connection() as db:
+                Access.require_session(db, self.account)
             return json.dumps({
                 "title": title, "language": language, "columns": [column.title(language) for column in selected],
                 "rows": _report_rows(view, projection, rules, any_match),
@@ -1725,6 +1720,9 @@ class Window(QMainWindow):
                 return
 
             def export_files():
+                with self.store._connection() as db:
+                    if not Access.require_session(db, self.account).exports:
+                        raise PermissionError
                 export_pack(path, view.snapshot.columns, rows, summary, pictures, language, begin, end, column, selection)
 
             log = details(field_changes(path.name, {}, {"save_copy": path.name}), location="meeting",
@@ -1745,5 +1743,9 @@ class Window(QMainWindow):
             if self.birthday_alert:
                 self.birthday_alert.close()
             self._finish_transition()
+            self.filter_timer.stop()
+            self.analysis_timer.stop()
             self.desktop_tools.close()
+            # Release the GIL while workers finish, before Qt destroys the pool.
+            self.bus.pool.waitForDone()
             event.accept()

@@ -115,7 +115,7 @@ class TaskPanel(QWidget):
         super().__init__()
         self.window, self.source = window, source
         self.t, self.account = window.t, window.account
-        self.rows = ()
+        self.rows = self.active = ()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         self.status = ComboBox()
@@ -146,11 +146,12 @@ class TaskPanel(QWidget):
             tasks = self.window.task_store.list(self.account, source=self.source)
             names = {item.key: item.name for item in self.window.access.accounts()}
         except (WorkbookError, OSError, sqlite3.Error) as error:
-            self.rows = ()
+            self.rows = self.active = ()
             self.message.setText(self.window._reason(error))
             self.table.replace(())
             self.update_controls()
             return 0
+        self.active = tuple(row for row in tasks if row.status in OPEN_STATUSES)
         state = self.status.currentData()
         self.rows = tuple(row for row in tasks
                           if state == "all" or state == row.status or state == "active" and row.status in OPEN_STATUSES)
@@ -159,7 +160,7 @@ class TaskPanel(QWidget):
                             self.t("task_source_" + row.source.kind)) for row in self.rows)
         self.message.setText(self.t("task_empty") if not self.rows else self.t("task_count", number=self.window.n(len(self.rows))))
         self.update_controls()
-        return sum(row.status in OPEN_STATUSES for row in tasks)
+        return len(self.active)
 
     def update_controls(self, *_):
         task = self.table.chosen(self.rows)

@@ -127,6 +127,28 @@ class Access:
         with self.store._connection() as db:
             return tuple(self._accounts(db).values())
 
+    @classmethod
+    def require_session(cls, db, actor):
+        """Refuse stale grants, disabled logins and guest access after first setup."""
+        if not actor or not actor.enabled:
+            raise PermissionError("access_denied")
+        configured = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts'").fetchone()
+        accounts = cls._accounts(db) if configured else {}
+        if (accounts or actor.key) and accounts.get(actor.key) != actor:
+            raise PermissionError("access_denied")
+        return actor
+
+    def sign_in(self, username, password):
+        """Audit interactive sign-ins without storing attempted names or secrets."""
+        account = self.authenticate(username, password)
+        with self.store._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if account:
+                self.require_session(db, account)
+            self.store.write_audit(db, account.name if account else "", "",
+                                   "session_opened" if account else "session_rejected", details(location="access"))
+        return account
+
     def managed_accounts(self, actor):
         with self.store._connection() as db:
             accounts = self._accounts(db)
@@ -227,6 +249,8 @@ class Access:
                 raise WorkbookError("access_denied")
             changes = field_changes(target.name, self._settings(target, accounts), {})
             changes.extend(self._detach(db, accounts, target))
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='report_templates'").fetchone():
+                db.execute("DELETE FROM report_templates WHERE owner=?", (target.key,))
             db.execute("DELETE FROM accounts WHERE key=?", (target.key,))
             self.store.write_audit(db, current.name, "", "account_removed", details(changes, location="access"))
 
@@ -266,6 +290,8 @@ class Access:
 
 def visible_view(view, account, private_columns=()):
     """Keep private fields out of data models, exported records and search catalogs."""
+    if not account.enabled:
+        raise PermissionError("access_denied")
     if view is None or account.sees_sensitive:
         return view
     private = set(private_columns) | SENSITIVE

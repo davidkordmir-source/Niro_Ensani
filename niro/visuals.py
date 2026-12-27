@@ -16,6 +16,10 @@ def _tint(color: str, opacity: int) -> QColor:
 
 @lru_cache(maxsize=8)
 def illustration(name: str) -> QImage:
+    if name == "horizon":
+        from .horizon import horizon
+
+        return horizon()
     return QImage(str(ASSETS / "looks" / name))
 
 
@@ -67,9 +71,13 @@ def draw_banner(painter: QPainter, bounds: QRectF, palette: Palette, rtl: bool, 
     art = illustration(design.artwork)
     if design.full_bleed and not art.isNull():
         crop = QRectF(*design.crop)
+        # Anchor the illustrated valley when a narrow viewport crops the edges.
+        ultra = design.artwork == "horizon"
         scale = max(bounds.width() / crop.width(), bounds.height() / crop.height())
         visible = QRectF(0, 0, bounds.width() / scale, bounds.height() / scale)
         visible.moveCenter(crop.center())
+        if ultra:
+            visible.moveLeft((crop.width() - visible.width()) * .25)
         painter.save()
         if not rtl:
             painter.translate(bounds.left() + bounds.right(), 0)
@@ -80,8 +88,8 @@ def draw_banner(painter: QPainter, bounds: QRectF, palette: Palette, rtl: bool, 
         opposite = bounds.topLeft() if rtl else bounds.topRight()
         scrim = QLinearGradient(edge, opposite)
         scrim.setColorAt(0, _tint(palette.hero_start, 230))
-        scrim.setColorAt(0.5, _tint(palette.hero_start, 125))
-        scrim.setColorAt(0.83, _tint(palette.hero_start, 0))
+        scrim.setColorAt(0.42 if ultra else 0.5, _tint(palette.hero_start, 156 if ultra else 125))
+        scrim.setColorAt(0.64 if ultra else 0.83, _tint(palette.hero_start, 0))
         painter.fillRect(bounds, scrim)
         painter.restore()
         return

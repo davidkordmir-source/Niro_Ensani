@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import atan2, ceil, degrees, floor, hypot, log10
 
 from PySide6.QtCore import (
@@ -12,10 +12,14 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import QBrush, QColor, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
-    QBoxLayout, QDialog, QFrame, QHeaderView, QScrollArea, QSizePolicy, QTableView, QToolTip, QVBoxLayout, QWidget,
+    QBoxLayout, QCheckBox, QDialog, QFrame, QGridLayout, QHeaderView, QScrollArea, QSizePolicy,
+    QStyle, QTableView, QToolTip, QVBoxLayout, QWidget,
 )
 
+from shiboken6 import isValid
+
 from .dashboard_grid import DashboardGrid, Tile
+from .filters import Rule, filter_records
 from .locale import PERSIAN_DIGITS, number, translate
 from .record_fields import date_from_text
 from .state import View
@@ -26,12 +30,21 @@ from .workbook import Column, group_key as _key
 
 
 COPY = {
+    "motion": ("کاهش حرکت", "Reduce motion"),
+    "remove": ("برداشتن فیلتر", "Remove filter"),
+    "filtered": ("{count} نفر از {total} نفر", "{count} of {total} people"),
+    "filtering": ("در حال محاسبه…", "Updating charts…"),
+    "failed": ("به‌روزرسانی نمودارها انجام نشد.", "Could not update charts."),
+    "guide": ("برای فیلتر، یک بخش حلقه یا سطر را انتخاب کنید.", "Select a slice or row to filter the dashboard."),
+    "undo": ("بازگردانی تغییر", "Undo change"),
+    "taller": ("افزایش ارتفاع نمودار", "Increase chart height"),
+    "shorter": ("کاهش ارتفاع نمودار", "Decrease chart height"),
     "title": ("داشبورد منابع انسانی", "Workforce dashboard"),
     "intro": ("ترکیب نیروی انسانی و تغییرات ثبت‌شده در بانک فعال", "Workforce composition and activity in the active bank"),
     "period": ("بازهٔ نمودار", "Chart period"),
     "days": ("{count} روز گذشته", "Last {count} days"),
     "total": ("تعداد کل نفرات", "Total personnel"),
-    "total_note": ("تمام رکوردهای شیت فعال در برنامه", "All records on the active sheet in the app"),
+    "total_note": ("همهٔ رکوردهای بانک فعال", "All records in the active bank"),
     "hire": ("افراد جذب جدید", "New hires"),
     "hire_note": ("بر اساس تاریخ ورود به سازمان", "Based on organization start dates"),
     "hire_empty": ("تاریخ ورود قابل محاسبه در شیت نیست.", "No usable start dates on this sheet."),
@@ -51,7 +64,12 @@ COPY = {
     "statuses": ("وضعیت اشتغال", "Employment status"),
     "status_empty": ("ستون وضعیت اشتغال در شیت فعال نیست.", "The active sheet has no employment status column."),
     "empty": ("هنوز رکوردی در شیت فعال وجود ندارد.", "The active sheet has no personnel records yet."),
-    "unlinked": ("برای دیدن آمار، بانک اکسل را متصل کنید.", "Connect an Excel workbook to view your analytics."),
+    "unlinked": ("برای دیدن آمار، یک بانک انتخاب کنید.", "Choose a bank to view your analytics."),
+    "first_steps": ("بانک پایگاه داده را باز کنید و فایل اکسل را وارد کنید. برای اتصال مستقیم به فایل، به تنظیمات بروید.",
+                    "Open the personnel database to import a workbook. For a live Excel connection, use Settings."),
+    "no_source": ("منتظر اتصال بانک توسط کاربر مجاز", "Waiting for an authorized user to select a bank"),
+    "status_help": ("نمودار پس از اتصال بانک دارای ستون وضعیت اشتغال نمایش داده می‌شود.",
+                    "Connect a bank with an employment status column to see this chart."),
     "unspecified": ("ثبت‌نشده", "Unspecified"),
     "other": ("سایر وضعیت‌ها", "Other statuses"),
     "charts": ("نمودارهای داشبورد", "Dashboard charts"),
@@ -210,26 +228,49 @@ def _smooth_line(points: list[QPointF]) -> QPainterPath:
 
 
 class _DashboardBanner(QWidget):
-    def __init__(self, title, lead, palette, button_):
+    def __init__(self, title, lead, palette, button_, assistant, language):
         super().__init__()
         self.design_palette = palette
         self.content = QVBoxLayout(self)
-        self.content.setSpacing(5)
+        self.content.setSpacing(1)
         self.content.addStretch(1)
+        self.date = label("", "smallMuted")
+        self.content.addWidget(self.date)
+        self.date.setAlignment(Qt.AlignmentFlag.AlignAbsolute | (Qt.AlignmentFlag.AlignRight if language == "fa" else Qt.AlignmentFlag.AlignLeft))
         self.title = label(title, "showcaseTitle", True)
         self.lead = label(lead, "showcaseLead", True)
         self.content.addWidget(self.title)
         self.content.addWidget(self.lead)
         self.content.addSpacing(7)
-        self.content.addWidget(button_, 0, Qt.AlignmentFlag.AlignLeading)
+        actions = row_layout(9)
+        actions.addWidget(button_)
+        actions.addWidget(assistant)
+        actions.addStretch()
+        self.content.addLayout(actions)
         self.content.addStretch(1)
-        self.setMinimumHeight(172)
+        self.setMinimumHeight(160)
         self.set_design(palette)
+        self.motion = True
+        self.entry = QVariantAnimation(self)
+        self.entry.setDuration(1450)
+        self.entry.setStartValue(0.)
+        self.entry.setEndValue(1.)
+        self.entry.valueChanged.connect(lambda _: self.update())
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.motion and self.design_palette.graphic and self.design_palette.graphic.artwork == "horizon":
+            self.entry.start()
+
+    def hideEvent(self, event):
+        self.entry.stop()
+        super().hideEvent(event)
 
     def set_design(self, palette):
         self.design_palette = palette
         ink = palette.graphic.hero_ink if palette.graphic else "#ffffff"
-        self.title.setStyleSheet(f"color: {ink}; font-size: 34px; font-weight: 700;")
+        self.title.setStyleSheet(f"color: {ink}; font-size: 30px; font-weight: 700;")
+        self.date.setStyleSheet(f"color: {palette.hero_secondary}; font-weight: 600;")
         self.lead.setStyleSheet(f"color: {palette.hero_secondary};")
         self._inset()
         self.update()
@@ -248,6 +289,24 @@ class _DashboardBanner(QWidget):
         painter = QPainter(self)
         rtl = self.layoutDirection() == Qt.LayoutDirection.RightToLeft
         draw_banner(painter, QRectF(self.rect()), self.design_palette, rtl)
+        if self.entry.state() == QVariantAnimation.State.Running:
+            # One brief meteor pass. No timers or animated backgrounds at rest.
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setClipRect(self.rect().adjusted(16, 0, -16, 0))
+            if not rtl:
+                painter.translate(self.width(), 0)
+                painter.scale(-1, 1)
+            for x, y, delay in ((.09, .12, 0), (.31, .07, .32), (.18, .24, .45)):
+                t = (self.entry.currentValue() - delay) / .55
+                if 0 < t < 1:
+                    tip = QPointF(self.width() * (x + .10 * t), self.height() * (y + .21 * t))
+                    tail = tip - QPointF(self.width() * .046, self.height() * .097)
+                    trail = QLinearGradient(tail, tip)
+                    trail.setColorAt(0, QColor(255, 255, 255, 0))
+                    trail.setColorAt(1, QColor(255, 255, 255, 190))
+                    painter.setOpacity(4 * t * (1 - t))
+                    painter.setPen(QPen(QBrush(trail), 1.4))
+                    painter.drawLine(tail, tip)
 
 
 class _MiniTrend(QWidget):
@@ -301,8 +360,8 @@ class _CountCard(QFrame):
         self.design_colors = None
         self.setObjectName("surface")
         stack = QVBoxLayout(self)
-        stack.setContentsMargins(15, 14, 15, 13)
-        stack.setSpacing(5)
+        stack.setContentsMargins(17, 12, 17, 11)
+        stack.setSpacing(2)
         header = row_layout(8)
         self.mark = label()
         self.mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -314,23 +373,27 @@ class _CountCard(QFrame):
         self.value = label("—", "metricValue")
         side = Qt.AlignmentFlag.AlignRight if language == "fa" else Qt.AlignmentFlag.AlignLeft
         self.value.setAlignment(side | Qt.AlignmentFlag.AlignAbsolute)
-        stack.addWidget(self.value)
+        data_line = row_layout(12)
+        data_line.addWidget(self.value)
+        self.sparkline = _MiniTrend(language)
+        data_line.addStretch(1)
+        data_line.addWidget(self.sparkline, 2)
+        stack.addLayout(data_line)
         self.note = label("", "smallMuted", True)
         self.note.setAlignment(side | Qt.AlignmentFlag.AlignAbsolute | Qt.AlignmentFlag.AlignTop)
         stack.addWidget(self.note)
-        self.sparkline = _MiniTrend(language)
-        stack.addWidget(self.sparkline)
         self.sparkline.hide()
-        stack.addStretch()
 
     def recolor(self, palette):
         colors = self.design_colors = palette.graphic.metrics[self.index] if palette.graphic else None
         color = colors.detail if colors else getattr(palette, self.tone)
         if colors:
             fill = linear_fill(colors.start, colors.end)
-            self.setStyleSheet(f"QFrame#surface {{ background: {fill}; border: 1px solid {color}; border-radius: 17px; }}")
+            border = QColor(colors.detail)
+            border.setAlpha(63)
+            self.setStyleSheet(f"QFrame#surface {{ background: {fill}; border: 1px solid {border.name(QColor.NameFormat.HexArgb)}; border-radius: 16px; }}")
             self.heading.setStyleSheet(f"color: {colors.ink};")
-            self.value.setStyleSheet(f"color: {colors.ink}; font-size: 38px;")
+            self.value.setStyleSheet(f"color: {colors.ink}; font-size: 34px;")
             self.note.setStyleSheet(f"color: {colors.ink};")
         else:
             self.setStyleSheet("")
@@ -350,6 +413,7 @@ class _AnimatedChart(QWidget):
         super().__init__()
         self.language, self.palette = language, palette
         self.progress = 1.0
+        self.motion = True
         self.animation = QVariantAnimation(self)
         self.animation.setDuration(270)
         self.animation.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -363,7 +427,7 @@ class _AnimatedChart(QWidget):
 
     def animate(self):
         self.animation.stop()
-        if self.isVisible():
+        if self.motion and self.isVisible() and not self.visibleRegion().isEmpty():
             self.animation.start()
         else:
             self._advance(1.0)
@@ -378,7 +442,7 @@ class _Trend(_AnimatedChart):
         super().__init__(language, palette)
         self.period = None
         self.empty_text = ""
-        self.setMinimumHeight(228)
+        self.setMinimumHeight(130)
 
     def set_period(self, period, empty_text):
         if self.period == period and self.empty_text == empty_text:
@@ -526,7 +590,7 @@ class _Donut(_AnimatedChart):
         super().__init__(language, palette)
         self.total = 0
         self.segments = ()
-        self.setMinimumHeight(100)
+        self.setMinimumHeight(96)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
     def set_counts(self, segments, total):
@@ -536,7 +600,7 @@ class _Donut(_AnimatedChart):
 
     def _bounds(self):
         styled = self.palette.graphic is not None
-        stroke = 23 if styled else 14
+        stroke = max(11, min(24, self.width() // 9, self.height() // 9)) if styled else 14
         extent = max(1, min(self.height() - 32, self.width() - stroke - 14))
         return QRectF((self.width() - extent) / 2, (self.height() - extent) / 2, extent, extent), stroke
 
@@ -580,7 +644,8 @@ class _Donut(_AnimatedChart):
         painter.setPen(QColor(self.palette.text))
         font = painter.font()
         font.setBold(True)
-        font.setPointSizeF(font.pointSizeF() + (9 if styled else 6))
+        font.setPixelSize(max(12, min(31 if styled else 25,
+                                       int((ring.width() - stroke) / max(1, len(number(self.language, self.total))) * 1.48))))
         painter.setFont(font)
         painter.drawText(ring, Qt.AlignmentFlag.AlignCenter, number(self.language, self.total))
 
@@ -669,7 +734,9 @@ class _DistributionCard(QWidget):
         if not employment:
             for delta, caption in ((-1, "−"), (1, "+")):
                 resize = button(caption)
-                resize.setFixedWidth(36)
+                resize.setFixedWidth(34)
+                resize.setAccessibleName(_text(language, "taller" if delta > 0 else "shorter"))
+                resize.setToolTip(resize.accessibleName())
                 resize.clicked.connect(lambda checked=False, step=delta: self.resize_requested.emit(step))
                 heading.addWidget(resize)
         heading.addWidget(self.details)
@@ -677,6 +744,9 @@ class _DistributionCard(QWidget):
         self.hint = label("", "smallMuted", True)
         self.hint.hide()
         body.addWidget(self.hint)
+        if employment:
+            self.guide = label(_text(language, "guide"), "smallMuted", True)
+            body.addWidget(self.guide)
         self.donut = _Donut(language, palette)
         self.donut.selected.connect(self._pick_slice)
         legend = QWidget()
@@ -684,7 +754,7 @@ class _DistributionCard(QWidget):
         legend_body.setContentsMargins(0, 0, 0, 0)
         legend_body.addStretch()
         self.legend = QVBoxLayout()
-        self.legend.setSpacing(6)
+        self.legend.setSpacing(4)
         legend_body.addLayout(self.legend)
         legend_body.addStretch()
         self.composition = _DistributionComposition(self.donut, legend)
@@ -705,6 +775,8 @@ class _DistributionCard(QWidget):
         self.hint.setText(hint)
         self.hint.setVisible(bool(hint) and not counts)
         self.composition.setVisible(bool(counts))
+        if self.employment:
+            self.guide.setVisible(bool(counts))
         self.details.setVisible(len(counts) > 5)
         self.donut.setAccessibleName(f"{self.title.full_text} · {number(self.language, total)}")
         if counts is not self.model.counts or self.total != total:
@@ -744,24 +816,31 @@ class _DistributionCard(QWidget):
             line = row_layout(7)
             line.setContentsMargins(0, 0, 0, 0)
             if self.interactive:
-                color_fill = self.palette.line if self.active == value and value is not None else self.palette.soft
+                active = self.active == value and value is not None
+                color_fill = self.palette.soft if active else self.palette.raised
+                border = self.palette.accent if active else "transparent"
                 member.setObjectName("distributionRow")
-                member.setStyleSheet(f"QPushButton#distributionRow {{ background:{color_fill}; border:0; border-radius:7px; padding:0; }}"
-                                     f"QPushButton#distributionRow:hover {{ background:{self.palette.line}; }}")
+                member.setStyleSheet(f"QPushButton#distributionRow {{ background:{color_fill}; border:1px solid {border}; border-radius:7px; padding:0; }}"
+                                     f"QPushButton#distributionRow:hover {{ background:{self.palette.soft}; }}"
+                                     f"QPushButton#distributionRow:focus {{ border:2px solid {self.palette.text}; }}")
                 member.setAccessibleName(f"{name} · {number(self.language, amount)}")
                 member.clicked.connect(lambda checked=False, idx=index: self._pick_slice(idx))
-                line.setContentsMargins(6, 4, 6, 4)
+                line.setContentsMargins(7, 3, 7, 3)
             elif theme or not self.employment:
                 member.setObjectName("distributionRow")
                 member.setStyleSheet(f"QWidget#distributionRow {{ background: {self.palette.soft}; border-radius: 7px; }}")
-                line.setContentsMargins(6, 4, 6, 4)
+                line.setContentsMargins(7, 3, 7, 3)
             member.setLayout(line)
             dot = label()
             dot.setFixedSize(9, 9)
             dot.setStyleSheet(f"background:{color}; border-radius:4px;")
             category = ElidedLabel("smallMuted")
             category.setText(name)
+            percent = f"{100 * amount / max(self.total, 1):.1f}".removesuffix(".0")
+            percent = percent.translate(PERSIAN_DIGITS).replace(".", "٫") + "٪" if self.language == "fa" else percent + "%"
             count = label(number(self.language, amount), "smallMuted")
+            member.setToolTip(escaped_tooltip(f"{name} · {percent}"))
+            count.setStyleSheet(f"color:{self.palette.text}; font-weight:700;")
             if self.interactive:
                 for child in (dot, category, count):
                     child.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
@@ -802,7 +881,7 @@ class _DistributionCard(QWidget):
                 name, _ = self.model.counts[index.row()]
                 dialog.accept()
                 self.picked.emit(name or "")
-            table.doubleClicked.connect(choose)
+            table.activated.connect(choose)
         dialog.exec()
 
 
@@ -816,12 +895,20 @@ class DashboardPage(QWidget):
     meeting_requested = Signal()
     open_source = Signal()
     open_personnel = Signal()
+    assistant_requested = Signal()
 
-    def __init__(self, language, palette):
+    def __init__(self, language, palette, settings=None):
         super().__init__()
         self.setObjectName("page")
         self.language, self.palette = language, palette
-        self.summary = summarize(None)
+        self.summary = self.unfiltered = summarize(None)
+        self.settings = settings
+        self._view = self._bus = None
+        self._revision = 0
+        self._schedule = QTimer(self)
+        self._schedule.setSingleShot(True)
+        self._schedule.setInterval(90)
+        self._schedule.timeout.connect(self._calculate_selection)
         self._t = lambda key, **values: _text(language, key, **values)
         self._n = lambda count: number(language, count)
         layout = QVBoxLayout(self)
@@ -834,12 +921,15 @@ class DashboardPage(QWidget):
         area.setObjectName("scrollContent")
         scroll.setWidget(area)
         body = self.body = QVBoxLayout(area)
-        body.setContentsMargins(25, 16, 25, 17)
-        body.setSpacing(12)
+        body.setContentsMargins(24, 14, 24, 16)
+        body.setSpacing(10)
         self.connected = False
         self.hero_action = button(translate(language, "open_source"), "primary")
         self.hero_action.clicked.connect(lambda: self.open_personnel.emit() if self.connected else self.open_source.emit())
-        self.showcase = _DashboardBanner(self._t("title"), self._t("intro"), palette, self.hero_action)
+        self.assistant = button(translate(language, "query"))
+        self.assistant.setEnabled(False)
+        self.assistant.clicked.connect(self.assistant_requested)
+        self.showcase = _DashboardBanner(self._t("title"), self._t("intro"), palette, self.hero_action, self.assistant, language)
         body.addWidget(self.showcase)
         self.selector = ComboBox()
         self.selector.setAccessibleName(self._t("period"))
@@ -850,26 +940,33 @@ class DashboardPage(QWidget):
             _CountCard(language, self._t("hire"), "plus", "good", 1),
             _CountCard(language, self._t("exit"), "departure", "warning", 2),
         )
-        chart_bar = row_layout(12)
-        chart_bar.addWidget(label(self._t("charts"), "sectionTitle", True), 1)
+        chart_bar = self.chart_bar = QGridLayout()
+        chart_bar.setSpacing(8)
+        chart_bar.setColumnStretch(0, 1)
+        self.chart_label = label(self._t("charts"), "sectionTitle", True)
+        self.motion_switch = QCheckBox(self._t("motion"))
+        default = not bool(self.style().styleHint(QStyle.StyleHint.SH_Widget_Animate))
+        self.motion_switch.setChecked(settings.value("ui/reducedMotion", default, bool) if settings else default)
+        self.motion_switch.toggled.connect(self._motion_changed)
         self.chart_button = button(self._t("choose_charts"))
         self.chart_button.setEnabled(False)
         self.chart_button.clicked.connect(self.choose_charts)
-        chart_bar.addWidget(self.chart_button)
         self.layout_button = button(translate(language, "charts_layout"))
         self.layout_button.setCheckable(True)
         self.layout_button.toggled.connect(self.edit_board)
-        chart_bar.addWidget(self.layout_button)
         self.preset_button = button(translate(language, "dashboard_chart_presets"))
         self.preset_button.clicked.connect(self.choose_layout)
-        chart_bar.addWidget(self.preset_button)
         self.meeting_button = button(translate(language, "meeting"))
         self.meeting_button.clicked.connect(self.meeting_requested)
-        chart_bar.addWidget(self.meeting_button)
+        self._compact = None
+        self._place_toolbar()
         body.addLayout(chart_bar)
         self.edit_strip, edit_panel = card()
         edit_line = row_layout()
         edit_line.addWidget(label(translate(language, "dashboard_grid_help"), "smallMuted", True), 1)
+        self.undo_board_button = button(self._t("undo"))
+        self.undo_board_button.setEnabled(False)
+        edit_line.addWidget(self.undo_board_button)
         self.reset_board_button = button(translate(language, "dashboard_reset_board"))
         edit_line.addWidget(self.reset_board_button)
         edit_panel.addLayout(edit_line)
@@ -879,11 +976,20 @@ class DashboardPage(QWidget):
         self.selection_bar, selection_content = card()
         selection = row_layout(7)
         self.selection_caption = ElidedLabel("sectionTitle")
+        self.selection_count = label("", "chip")
+        self.filter_choice = ComboBox()
+        self.filter_choice.setAccessibleName(self._t("remove"))
+        self.filter_choice.setMaximumWidth(195)
+        self.filter_choice.setSizeAdjustPolicy(ComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.filter_choice.setMinimumContentsLength(12)
+        self.filter_choice.activated.connect(self._remove_filter)
         open_results = button(translate(language, "drill_result"), "primary")
         clear = button(translate(language, "clear_selection"))
         open_results.clicked.connect(self.open_selection)
         clear.clicked.connect(self.selection_cleared)
         selection.addWidget(self.selection_caption, 1)
+        selection.addWidget(self.selection_count)
+        selection.addWidget(self.filter_choice)
         selection.addWidget(open_results)
         selection.addWidget(clear)
         selection_content.addLayout(selection)
@@ -899,7 +1005,7 @@ class DashboardPage(QWidget):
         trend_header.addWidget(label(self._t("trend"), "sectionTitle", True), 1)
         trend_header.addWidget(self.selector)
         trend_body.addLayout(trend_header)
-        trend_body.addWidget(label(self._t("trend_note"), "smallMuted", True))
+        trend_body.setSpacing(5)
         self.trend = _Trend(language, palette)
         trend_body.addWidget(self.trend, 1)
         key_bar = row_layout(12)
@@ -920,27 +1026,81 @@ class DashboardPage(QWidget):
 
         self.employment = _DistributionCard(language, palette, self._t("statuses"), employment=True)
         self.employment.picked.connect(self._pick_employment)
+        self.employment.donut.setToolTip(self._t("guide"))
         self.chart_cards = {}
         self.board = DashboardGrid(language)
         self.board.changed.connect(self.board_changed)
+        self.board.undo_available.connect(self.undo_board_button.setEnabled)
+        self.undo_board_button.clicked.connect(self.board.undo)
         self.reset_board_button.clicked.connect(lambda: self.board.clear())
         body.addWidget(self.board)
         self.chart_to_reveal = None
         self.selector.currentIndexChanged.connect(self._present_period)
         self.recolor(palette)
+        self._motion_changed(self.reduced_motion(), save=False)
+
+    def resizeEvent(self, event):
+        self._place_toolbar()
+        super().resizeEvent(event)
+
+    def _place_toolbar(self):
+        actions = self.chart_button, self.layout_button, self.preset_button, self.meeting_button
+        compact = self.width() < 260 + self.motion_switch.sizeHint().width() + sum(item.sizeHint().width() for item in actions)
+        if self._compact == compact:
+            return
+        self._compact = compact
+        while self.chart_bar.count():
+            self.chart_bar.takeAt(0)
+        self.chart_bar.addWidget(self.chart_label, 0, 0, 1, 4 if compact else 1)
+        self.chart_bar.addWidget(self.motion_switch, 0, 4 if compact else 1)
+        for column, action in enumerate(actions, 1 if compact else 2):
+            self.chart_bar.addWidget(action, int(compact), column)
+
+    def reduced_motion(self):
+        return self.motion_switch.isChecked()
+
+    def _motion_changed(self, reduced, *, save=True):
+        if save and self.settings is not None:
+            self.settings.setValue("ui/reducedMotion", reduced)
+        self.showcase.motion = not reduced
+        if reduced:
+            self.showcase.entry.stop()
+            self.showcase.update()
+        for chart in self.findChildren(_AnimatedChart):
+            chart.motion = not reduced
+            if reduced:
+                chart.animation.stop()
+                chart._advance(1.)
+
+    def set_view(self, view, bus):
+        # Only the authorized projection supplied by Window may feed chart filters.
+        self._view, self._bus = view, bus
+        self.assistant.setEnabled(bool(view and view.snapshot.columns))
 
     def connection(self, connected, can_connect):
         self.connected = connected
+        self.showcase.lead.setText(self._t("intro" if connected else "first_steps" if can_connect else "no_source"))
         self.hero_action.setText(translate(self.language, "people" if connected else "open_source"))
         self.hero_action.setVisible(connected or can_connect)
         self.hero_action.setIcon(icon("people" if connected else "excel", "#ffffff", 17))
 
     def set_summary(self, summary: DashboardSummary):
+        self.unfiltered = summary
+        self._revision += 1
+        self._schedule.stop()
+        self._present_summary(summary)
+
+    def _present_summary(self, summary):
         self.summary = summary
+        today = summary.periods[0].first_day.addDays(summary.periods[0].days - 1)
+        weekdays = (("دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه", "شنبه", "یکشنبه")
+                    if self.language == "fa" else ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"))
+        self.showcase.date.setText(f"{weekdays[today.dayOfWeek() - 1]}  ·  {_date(self.language, today, full=True)}")
+        self._place_toolbar()
         self.selector.setEnabled(summary.total is not None)
         self._present_period()
         total = summary.total or 0
-        hint = self._t("empty" if not total else "status_empty") if summary.total is not None else ""
+        hint = self._t("empty" if not total else "status_empty") if summary.total is not None else self._t("status_help")
         self.employment.present(summary.statuses or (), total, hint)
         self.employment.enable_selection(self.selected_values.get(summary.status_key))
         self._present_charts(summary.charts, total)
@@ -954,9 +1114,48 @@ class DashboardPage(QWidget):
         self.selection_caption.setText("  ·  ".join(f"{titles.get(key, key)}: {value or self._t('unspecified')}"
                                                     for key, value in selected.items()))
         self.selection_bar.setVisible(bool(selected))
+        choices = [(None, self._t("remove"))] + [
+            (key, f"{titles.get(key, key)} · {value or self._t('unspecified')}") for key, value in selected.items()
+        ]
+        fill_options(self.filter_choice, choices)
+        self._revision += 1
+        self._schedule.stop()
+        if selected and self._view is not None and self._bus is not None:
+            self.selection_count.setText(self._t("filtering"))
+            self._schedule.start()
+        elif self.summary is not self.unfiltered:
+            self._present_summary(self.unfiltered)
         self.employment.enable_selection(selected.get(self.summary.status_key))
         for key, panel in self.chart_cards.items():
             panel.enable_selection(selected.get(key))
+
+    def _remove_filter(self, index):
+        key = self.filter_choice.itemData(index)
+        if key in self.selected_values:
+            self.category_selected.emit(key, self.selected_values[key])
+
+    def _calculate_selection(self):
+        view, revision, original = self._view, self._revision, self.unfiltered
+        rules = tuple(Rule(key, "group" if value else "blank", value) for key, value in self.selected_values.items())
+        keys = tuple(column.key for column, _ in original.charts)
+        today = original.periods[0].first_day.addDays(original.periods[0].days - 1)
+
+        def calculate():
+            records = filter_records(view.records, view.snapshot.columns, rules=rules)
+            return summarize(replace(view, records=tuple(records)), today, keys)
+
+        def display(summary, error):
+            # A language switch destroys the previous page while work may still be queued.
+            if not isValid(self) or revision != self._revision or view is not self._view:
+                return
+            if error:
+                self._present_summary(original)
+                self.selection_count.setText(self._t("failed"))
+                return
+            self.selection_count.setText(self._t("filtered", count=self._n(summary.total), total=self._n(original.total or 0)))
+            self._present_summary(summary)
+
+        self._bus.submit(calculate, display)
 
     def set_card_layout(self, order, wide):
         self.layout_order, self.wide_cards = tuple(order), frozenset(wide)
@@ -985,6 +1184,8 @@ class DashboardPage(QWidget):
             panel = self.chart_cards.get(column.key)
             if panel is None:
                 panel = self.chart_cards[column.key] = _DistributionCard(self.language, self.palette, title)
+                panel.donut.motion = not self.reduced_motion()
+                panel.donut.setToolTip(self._t("guide"))
                 panel.picked.connect(lambda value, key=column.key: self.category_selected.emit(key, value))
                 panel.resize_requested.connect(lambda amount, key=tile_key: self.board.adjust(key, 0, amount, resize=True))
             panel.present(counts, total, self._t("empty"), title=title)
@@ -1017,10 +1218,14 @@ class DashboardPage(QWidget):
             exit_note = "exit_date"
         values = (summary.total, sum(period.hires) if period.hires is not None else None, departure_total)
         notes = ("total_note", "hire_note" if values[1] is not None else "hire_empty", exit_note)
+        if summary.total is None:
+            notes = ("total_note", "hire_note", "exit_date")
         for metric, value, note, trend in zip(self.metrics, values, notes, (None, period.hires, period.departures)):
             metric.value.setText("—" if value is None else self._n(value))
-            metric.note.setText(self._t(note) if summary.total is not None else "")
+            metric.note.setText(self._t(note))
             metric.set_series(trend)
+        if summary is not self.unfiltered:
+            self.metrics[0].note.setText(self._t("filtered", count=self._n(summary.total), total=self._n(self.unfiltered.total or 0)))
         self.trend.set_period(period, self._t("unlinked" if summary.total is None else "trend_empty" if all(v is None for v in (period.hires, period.departures)) else "no_events"))
         for key, series in zip(("hire", "exit"), (period.hires, period.departures)):
             for widget in self.trend_keys[key]:
@@ -1042,8 +1247,12 @@ class DashboardPage(QWidget):
         self.employment.recolor(palette)
         for chart in self.chart_cards.values():
             chart.recolor(palette)
+        self.assistant.setIcon(icon("search", palette.text, 17))
+        self.layout_button.setIcon(icon("dashboard", palette.accent, 16))
+        self.preset_button.setIcon(icon("reports", palette.accent, 16))
+        self.meeting_button.setIcon(icon("download", palette.accent, 16))
         self.chart_button.setIcon(icon("analytics", palette.accent, 17))
         trend_colors = palette.graphic.trend if palette.graphic else (palette.accent, palette.warning)
         for key, color in zip(("hire", "exit"), trend_colors):
             self.trend_keys[key][0].setStyleSheet(f"background:{color}; border-radius:4px;")
-        self.set_summary(self.summary)
+        self._present_summary(self.summary)
