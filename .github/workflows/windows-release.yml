@@ -4,6 +4,7 @@ on:
   workflow_dispatch:
   push:
     tags: ["v*"]
+    branches: ["ultra/v3.6.0"]
 
 permissions:
   contents: read
@@ -19,10 +20,9 @@ jobs:
       - name: Validate workbook sync and reports
         shell: bash
         run: |
-          core="$RUNNER_TEMP/niro-core-requirements.txt"
-          grep -Ev '^(PySide6-|PyQt6)' requirements.txt > "$core"
+          export QT_QPA_PLATFORM=offscreen
           log="$RUNNER_TEMP/niro-core.log"
-          if ! (python -m pip install -r "$core" && python -m unittest discover -s tests -v) 2>&1 | tee "$log"; then
+          if ! (python -m pip install -r requirements.txt && python -m unittest discover -s tests -v && python -m unittest discover -s tests/gui -v) 2>&1 | tee "$log"; then
             echo "::error title=Workbook and report checks::$(tail -12 "$log" | paste -sd ' ' -)"
             exit 1
           fi
@@ -55,6 +55,7 @@ jobs:
           folder="NiroDesk-$version"
           archive="$GITHUB_WORKSPACE/dist/NiroDesk-Windows-x64-with-source.zip"
           git archive --format=zip --prefix="$folder/Source/" --output="$archive" HEAD
+          git archive --format=zip --prefix="$folder/" --output="dist/$folder-Source.zip" HEAD
           mkdir -p "$RUNNER_TEMP/$folder"
           cp dist/NiroDesk-Setup-x64.exe* "$RUNNER_TEMP/$folder/"
           guide="docs/$folder-User-Guide-fa.pdf"
@@ -65,12 +66,17 @@ jobs:
           cd "$RUNNER_TEMP"
           zip -q -0 "$archive" "$folder"/*
           unzip -tq "$archive"
+          cd "$GITHUB_WORKSPACE/dist"
+          unzip -tq "$folder-Source.zip"
+          sha256sum *.exe *.zip > SHA256SUMS.txt
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: NiroDesk-Windows-x64
           path: |
             dist/NiroDesk-Setup-x64.exe*
             dist/NiroDesk-Windows-x64-with-source.zip
+            dist/NiroDesk-*-Source.zip
+            dist/SHA256SUMS.txt
             dist/NiroDesk-*-User-Guide-fa.pdf
           if-no-files-found: error
 
@@ -103,6 +109,20 @@ jobs:
             $desktop = [Environment]::GetFolderPath('Desktop')
             if (!(Test-Path (Join-Path $desktop 'Niro Desk.lnk'))) { throw "Missing desktop shortcut" }
             if (!(Test-Path (Join-Path $root 'NiroDesk.exe'))) { throw "Missing native launcher" }
+            $shortcut = Join-Path $desktop 'Niro Desk.lnk'
+            $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+            if ($link.TargetPath -ne (Join-Path $root 'NiroDesk.exe')) { throw "Shortcut target mismatch" }
+            Start-Process -FilePath $shortcut
+            $deadline = (Get-Date).AddSeconds(50)
+            do {
+              Start-Sleep -Milliseconds 500
+              $ui = Get-Process -Name pythonw -ErrorAction SilentlyContinue | Where-Object {
+                $_.Path -eq (Join-Path $root 'app/pythonw.exe') -and $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -match '·'
+              } | Select-Object -First 1
+            } until ($ui -or (Get-Date) -gt $deadline)
+            if (!$ui -or !$ui.Responding) { throw "Installed shortcut did not open the main window" }
+            Write-Output "Desktop shortcut opened a responsive Niro Desk window."
+            if (!$ui.CloseMainWindow() -or !$ui.WaitForExit(20000) -or $ui.ExitCode -ne 0) { throw "App failed to close cleanly" }
             $runtime = Join-Path $root 'app/python.exe'
             & $runtime -I -B (Join-Path $root 'app/niro/workbook_wizard.py') --self-test
             if ($LASTEXITCODE -ne 0) { throw "Tkinter connection wizard failed with exit code $LASTEXITCODE" }
@@ -123,7 +143,10 @@ jobs:
           }
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/ultra/v3.6.0' &&
+       startsWith(github.event.head_commit.message, 'Release Niro Desk Ultra v3.6.0'))
     needs: installed-smoke
     runs-on: ubuntu-24.04
     permissions:
@@ -140,9 +163,18 @@ jobs:
         run: |
           shopt -s nullglob
           guides=(installer/NiroDesk-*-User-Guide-fa.pdf)
-          gh release create "$GITHUB_REF_NAME" \
-            installer/NiroDesk-Windows-x64-with-source.zip \
-            installer/NiroDesk-Setup-x64.exe installer/NiroDesk-Setup-x64.exe.sha256 \
-            "${guides[@]}" \
-            --verify-tag --title "Niro Desk $GITHUB_REF_NAME" \
-            --notes "Download the ZIP for the offline Windows x64 installer and full source code. Extract it, run NiroDesk-Setup-x64.exe, then connect your local XLSX workbook. The Persian user guide is available as a separate PDF when included with the release."
+          (cd installer && sha256sum --check SHA256SUMS.txt)
+          tag="$GITHUB_REF_NAME"
+          options=(--verify-tag)
+          if [[ "$GITHUB_REF" == "refs/heads/ultra/v3.6.0" ]]; then
+            tag=v3.6.0
+            test -f installer/NiroDesk-3.6.0-Source.zip
+            options=(--target "$GITHUB_SHA")
+          fi
+          gh release create "$tag" "${options[@]}" \
+            installer/NiroDesk-Windows-x64-with-source.zip installer/NiroDesk-*-Source.zip \
+            installer/NiroDesk-Setup-x64.exe installer/NiroDesk-Setup-x64.exe.sha256 installer/SHA256SUMS.txt \
+            "${guides[@]}" --title "Niro Desk Ultra $tag" \
+            --notes "نیرو دسک اولترا • داشبورد تعاملی، پروندهٔ ۳۶۰ درجه، استودیوی گزارش، دستیار آفلاین، مرکز هشدار و پشتیبان‌گیری. پیش از ارتقا یک نسخه پشتیبان بگیرید.
+
+          The unsigned Windows x64 setup works offline. Use the combined ZIP for setup plus full source, or choose the source ZIP separately. Check SHA256SUMS.txt before installing. Back up your profile with the same Windows account before upgrading. Keep unencrypted spreadsheets and exported reports private."
