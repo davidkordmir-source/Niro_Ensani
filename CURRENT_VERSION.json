@@ -1,0 +1,13 @@
+{
+  "project": "نیرو (Niro Desk Ultra)",
+  "current_version": "3.6.0",
+  "current_branch": "ultra/v3.6.0",
+  "current_commit": "731433f0ca06f5d33a8d5e5e0e9927d4f2b7497f",
+  "release_documentation": "https://github.com/davidkordmir-source/Niro_Ensani/releases/tag/v3.6.0",
+  "github_release_tag": "v3.6.0",
+  "git_tag": "v3.6.0",
+  "release_status": "published",
+  "version_evidence": "تگ، شاخه و GitHub Release آخرین نسخه را تأیید می‌کنند؛ main قدیمی‌تر است.",
+  "metadata_updated_utc": "2026-12-29",
+  "maintenance": "Verify branch, tags and released versions before updating this file; update README together. Do not equate packaging branches with source development branches."
+}
